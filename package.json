@@ -11,7 +11,8 @@
     "@temporalio/client": "^1.11.7",
     "@temporalio/common": "^1.11.7",
     "@temporalio/worker": "^1.11.7",
-    "@temporalio/workflow": "^1.11.7"
+    "@temporalio/workflow": "^1.11.7",
+    "protobufjs": "^8.7.1"
   },
   "devDependencies": {
     "@types/node": "^22.0.0",
