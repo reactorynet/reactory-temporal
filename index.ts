@@ -7,6 +7,7 @@ import services from './services';
 import translations from './i18n';
 import workflows from './workflows';
 import { workflowSteps } from './workflow';
+import env from './env';
 
 const ReactoryTemporal: Reactory.Server.IReactoryModule = {
   id: 'reactory-temporal',
@@ -16,6 +17,7 @@ const ReactoryTemporal: Reactory.Server.IReactoryModule = {
   description: 'Reactory Temporal.io Integration Module - Durable Workflow Execution Bridge',
   dependencies: ['core.ReactoryServer@1.0.0'],
   priority: 3,
+  env,
   graphDefinitions: graph,
   /**
    * Engine workflows this module registers (the bridge bootstrap). Temporal-side
