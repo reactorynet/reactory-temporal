@@ -84,6 +84,8 @@ const CALLERS: Record<string, Caller> = {
   adminOfAnotherClient: { user: { _id: 'u-other', memberships: { globex: ['USER', 'ADMIN'] } }, clientKey: 'acme' },
   // A platform role on the user record, no membership in acme.
   platformAdmin: { user: { _id: 'u-sys', roles: ['SYSADMIN'], memberships: {} }, clientKey: 'acme' },
+  // A client membership role that carries a platform role's name, nothing on the user record.
+  clientRoleNamedLikePlatform: { user: { _id: 'u-named', memberships: { acme: ['USER', 'SYSADMIN', 'SYSTEM'] } }, clientKey: 'acme' },
 };
 
 /** Which callers each rule admits. */

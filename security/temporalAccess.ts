@@ -115,7 +115,13 @@ export function callerClientKey(context: Reactory.Server.IReactoryContext | null
   return text.length > 0 ? text : null;
 }
 
-/** True when the caller holds at least one of `roles` in the request's client. */
+/**
+ * True when the caller holds at least one of `roles`. A platform role counts only
+ * on the user record (`holdsPlatformRole`), the same place `connectionForCaller`
+ * reads it; every other role is checked as a membership role in the request's
+ * client, so a client role that happens to carry a platform role's name is not
+ * admitted by that name.
+ */
 export function holdsAnyRole(
   context: Reactory.Server.IReactoryContext | null | undefined,
   roles: readonly string[],
@@ -123,7 +129,7 @@ export function holdsAnyRole(
   if (!context) return false;
   if (roles.some((role) => TEMPORAL_PLATFORM_ROLES.includes(role)) && holdsPlatformRole(context)) return true;
   if (typeof context.hasRole !== 'function') return false;
-  return roles.some((role) => {
+  return roles.filter((role) => !TEMPORAL_PLATFORM_ROLES.includes(role)).some((role) => {
     try {
       return context.hasRole(role) === true;
     } catch {
