@@ -9,7 +9,15 @@
  * AUTH: `ReactoryClientAuthenticationMiddleware` is installed globally (see
  * express/middleware/index.ts) ahead of route handling, so every request here has
  * already been authenticated with `x-client-key` / `x-client-pwd` and carries
- * `req.partner`. The handlers assert that rather than re-implementing auth.
+ * `req.partner`.
+ *
+ * - `POST /events` needs the client key and password. It records and publishes an
+ *   outcome only for a watch of the request's client that is still waiting for
+ *   exactly that workflow id, event name and key, under that watch's tenant.
+ *   Otherwise it does nothing, and answers the same way.
+ * - `GET /watches` also needs a signed-in user (the `jwt` strategy, as the GraphQL
+ *   endpoint) holding ADMIN, WORKFLOW_ADMIN or WORKFLOW_OPERATOR in the client: a
+ *   watch names a run's instance and step.
  */
 
 import express, { Response } from 'express';
@@ -17,21 +25,13 @@ import logger from '@reactory/server-core/logging';
 import {
   ALLOWED_EVENT_PREFIX,
   DEFAULT_SETTLED_EVENT,
+  REPORTABLE_STATUSES,
   TEMPORAL_EVENT_BRIDGE_SERVICE_ID,
   ITemporalEventBridge,
 } from '../workflow/events';
 import TemporalWorkflowWatchModel from '../models/TemporalWorkflowWatch';
-
-/** Statuses a caller may report on a settle callback. */
-const REPORTABLE_STATUSES = [
-  'COMPLETED',
-  'FAILED',
-  'CANCELED',
-  'TERMINATED',
-  'TIMED_OUT',
-  'CONTINUED_AS_NEW',
-  'AWAIT_TIMEOUT',
-];
+import { requireSignedInUser, requireAnyRole } from './routeAccess';
+import { TEMPORAL_READER_ROLES } from '../security/temporalAccess';
 
 const router = express.Router();
 
@@ -52,14 +52,20 @@ function resolveBridge(req: any, res: Response): ITemporalEventBridge | null {
 
 /**
  * @route POST /api/temporal/v1/events
- * @description Publish a Temporal event into the Reactory workflow engine, waking any
- *              step suspended on (eventName, eventKey).
- * @access Partner (global client-key authentication)
+ * @description Report a Temporal outcome to the step of the request's client that
+ *              waits for it.
+ * @access Partner (global client-key authentication): the client key and password.
  *
  * Body: { eventName?, eventKey, workflowId?, runId?, data? }
  *   eventName defaults to temporal.workflow.settled — the topic awaiting steps use.
  *   eventKey is the correlation key, which for the standard flow is the Temporal
- *   workflowId.
+ *   workflowId; workflowId defaults to eventKey.
+ *
+ * The outcome is recorded and published only when a watch of the request's client
+ * exists for that workflow id, event name and key and is still waiting; it is
+ * published under that watch's tenant. Otherwise nothing is recorded or published.
+ * Both cases answer 200, with `accepted` saying which; the answer is the same
+ * whether a matching watch is missing, has settled or belongs to another client.
  */
 router.post('/events', async (req: any, res: Response) => {
   const partner = req.partner;
@@ -86,6 +92,13 @@ router.post('/events', async (req: any, res: Response) => {
     });
   }
 
+  if ((workflowId !== undefined && typeof workflowId !== 'string') || (runId !== undefined && typeof runId !== 'string')) {
+    return res.status(400).json({
+      success: false,
+      error: { message: 'workflowId and runId must be strings' },
+    });
+  }
+
   if (data?.status !== undefined && !REPORTABLE_STATUSES.includes(data.status)) {
     return res.status(400).json({
       success: false,
@@ -98,6 +111,7 @@ router.post('/events', async (req: any, res: Response) => {
 
   try {
     const result = await bridge.settleFromCallback({
+      clientKey: String(partner.key),
       workflowId: workflowId || correlationKey,
       runId,
       eventName,
@@ -105,9 +119,9 @@ router.post('/events', async (req: any, res: Response) => {
       data: data || {},
     });
     logger.info(
-      `Temporal callback published '${eventName}' (key: ${correlationKey}, acked: ${result.watchAcked})`,
+      `Temporal callback '${eventName}' (key: ${correlationKey}): accepted ${result.accepted}, acked ${result.watchAcked}`,
     );
-    return res.status(200).json({ success: true, accepted: true, watchAcked: result.watchAcked });
+    return res.status(200).json({ success: true, accepted: result.accepted, watchAcked: result.watchAcked });
   } catch (error: any) {
     logger.error(`Temporal callback failed for '${eventName}' (${correlationKey}): ${error.message}`);
     return res.status(500).json({ success: false, error: { message: error.message } });
@@ -116,21 +130,24 @@ router.post('/events', async (req: any, res: Response) => {
 
 /**
  * @route GET /api/temporal/v1/watches
- * @description Operational visibility into outstanding completion watches for the
- *              calling partner — which runs the engine is still waiting on, and
+ * @description Operational visibility into outstanding completion watches of the
+ *              request's client — which runs the engine is still waiting on, and
  *              whether any delivery has been abandoned.
- * @access Partner
+ * @access Signed-in user with ADMIN, WORKFLOW_ADMIN or WORKFLOW_OPERATOR in the client, or a platform role
  */
-router.get('/watches', async (req: any, res: Response) => {
+router.get('/watches', requireSignedInUser, requireAnyRole(TEMPORAL_READER_ROLES), async (req: any, res: Response) => {
   const partner = req.partner;
-  if (!partner) {
+  const clientKey = partner?.key ? String(partner.key) : '';
+  if (!clientKey) {
     return res.status(401).json({ success: false, error: { message: 'Unauthenticated' } });
   }
 
   const { status, workflowId, limit } = req.query;
-  const query: Record<string, any> = { clientKey: partner.key };
-  if (status) query.status = status;
-  if (workflowId) query.workflowId = workflowId;
+  // Query values are taken as plain strings only, so an operator object cannot
+  // widen the client filter or the others.
+  const query: Record<string, any> = { clientKey };
+  if (typeof status === 'string' && status) query.status = status;
+  if (typeof workflowId === 'string' && workflowId) query.workflowId = workflowId;
 
   try {
     const watches = await TemporalWorkflowWatchModel.find(query)

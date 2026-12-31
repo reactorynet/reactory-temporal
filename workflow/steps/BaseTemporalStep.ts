@@ -22,6 +22,7 @@ import {
 } from '@reactory/server-modules/reactory-core/workflow/YamlFlow/steps/interfaces/IYamlStep';
 import { TemporalClientService } from '../../services/TemporalClientService';
 import { ITemporalConnectionConfig } from '../../types';
+import { stepConnection } from '../../services/clientConnections';
 
 export const TEMPORAL_CLIENT_SERVICE_ID = 'reactory.TemporalClientService@1.0.0';
 
@@ -73,9 +74,20 @@ export abstract class BaseTemporalStep extends BaseYamlStep {
   }
 
   /**
-   * Build the connection config for this step from its own config, resolving
-   * templates. Returns undefined when nothing is configured, so the service falls
-   * back to environment defaults.
+   * The client a run belongs to: its engine tenant, else the executing partner.
+   * The same key the step records on its watch.
+   */
+  protected runClientKey(context: StepExecutionContext): string | undefined {
+    return (context.workflow as any)?.tenantId || (context.reactoryContext?.partner as any)?.key || undefined;
+  }
+
+  /**
+   * The connection this step uses (services/clientConnections.ts `stepConnection`):
+   * - in a run of a client that has a connection assigned, that connection; a step
+   *   that names another one throws (the step fails with the reason);
+   * - otherwise the step's own `connection` / `connectionKey` / `namespace`, with
+   *   templates resolved, except a connection assigned to another client; or
+   *   undefined when it names none, so the service uses the server-wide connection.
    */
   protected resolveConnection(context: StepExecutionContext): ITemporalConnectionConfig | undefined {
     const config = this.config as TemporalStepCommonConfig;
@@ -83,8 +95,10 @@ export abstract class BaseTemporalStep extends BaseYamlStep {
     const connectionKey = this.optional(config.connectionKey, context);
     const namespace = this.optional(config.namespace, context) || inline?.namespace;
 
-    if (!inline && !connectionKey && !namespace) return undefined;
-    return { ...(inline || {}), connectionKey: connectionKey || inline?.connectionKey, namespace };
+    const requested = !inline && !connectionKey && !namespace
+      ? undefined
+      : { ...(inline || {}), connectionKey: connectionKey || inline?.connectionKey, namespace };
+    return stepConnection(this.runClientKey(context), requested);
   }
 
   /**

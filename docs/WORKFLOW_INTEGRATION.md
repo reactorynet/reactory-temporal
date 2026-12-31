@@ -369,8 +369,8 @@ sets `eventPublished` once, and a publish with no subscription is simply dropped
 
 ### 5.5 REST callback route
 
-`POST /api/temporal/v1/events` — mounted from `routes/index.ts` behind
-`context.auth.authenticatePartner` (the `reactory-communicator` webhook pattern):
+`POST /api/temporal/v1/events` — mounted from `routes/index.ts`. The server's global
+client authentication (`x-client-key` / `x-client-pwd`) runs before it:
 
 ```json
 { "eventName": "temporal.workflow.settled",
@@ -379,10 +379,35 @@ sets `eventPublished` once, and a publish with no subscription is simply dropped
   "workflowId": "batch_2026_001", "runId": "…" }
 ```
 
-`200 { accepted: true, watchAcked: boolean }`. The handler validates the event name against an
-allowlist (`temporal.*` only), records the outcome on the matching watch if one exists (so the
-sweeper's ack/retry logic still applies), and publishes. This is the path for **externally hosted
-Temporal workers** that Reactory did not start and cannot watch in-process.
+`200 { success: true, accepted: boolean, watchAcked: boolean }`. The handler checks that the event
+name begins with `temporal.` and that `data.status`, when given, is a reportable status. Then it
+looks for a watch that waits for the event: one of the request's client, for this `workflowId`
+(default: the event key), event name and key, with status `pending`. If it finds one, it records
+the outcome on that watch, so the sweeper's ack and retry logic applies, and publishes under the
+watch's tenant (`accepted: true`). Otherwise it records and publishes nothing (`accepted: false`).
+The answer is the same whether a matching watch is missing, has settled or belongs to another
+client. This is the path for **externally hosted Temporal workers** that Reactory did not start and
+cannot watch in-process.
+
+**What it requires and does.**
+
+- It needs the client key and password (`x-client-key` / `x-client-pwd`).
+- It checks the event name, the reported status, and that a watch of that client is waiting for
+  exactly that workflow id, event name and key.
+- It records and publishes the outcome only for that watch, under the watch's tenant. Otherwise it
+  does nothing and answers the same way: it never reaches another client's watches, never publishes
+  an event that no watch waits for, and never changes a watch that has already settled.
+- On a server where publishing a workflow event needs a signed-in user, the route's own publish
+  is refused because the request has no user. The outcome is already on the watch, and the
+  background sweep delivers it on its next pass.
+
+`GET /api/temporal/v1/watches` lists the request's client's watches. It needs a signed-in user
+(the `jwt` strategy) holding ADMIN, WORKFLOW_ADMIN or WORKFLOW_OPERATOR in the client, because a
+watch names a run's instance and step.
+
+**Where a worker learns how to call back.** From its own configuration: `notifyReactoryActivity`
+reads `REACTORY_API_URL`, `REACTORY_CLIENT_KEY` and `REACTORY_CLIENT_PWD` from the worker's
+environment. The correlation key is the Temporal workflow id unless the step sets `eventKey`.
 
 Companion Temporal-side helper in `workflows/activities.ts`:
 `notifyReactoryActivity(eventName, eventKey, data)` — a plain activity that POSTs to the route, so
@@ -398,6 +423,46 @@ completion.
 * **Add every new step type to `reactory-core/workflow/YamlFlow/schema/WorkflowSchema.json`'s
   `type` enum** — Ajv rejects unknown types at parse time (§1.6). The enum's own comment concedes
   it must be hand-synced; a follow-up could generate it from the live registry.
+
+### 5.7 Who may call what
+
+Every GraphQL operation has a role rule, written on the field with `@auth` and checked again in
+the resolver (`security/temporalAccess.ts`) before anything is contacted. Client roles are checked
+in the request's client. Platform roles (SYSADMIN or SYSTEM on the user record) are admitted
+everywhere. An anonymous caller and a signed-in user without one of the roles get nothing.
+
+| Operation | Roles in the client |
+|---|---|
+| `temporalStartWorkflow`, `temporalSignalWorkflow`, `temporalCancelWorkflow`, `temporalTerminateWorkflow` | ADMIN, WORKFLOW_ADMIN |
+| `temporalWorkflowStatus`, `temporalQueryWorkflow`, `temporalPing` | ADMIN, WORKFLOW_ADMIN, WORKFLOW_OPERATOR |
+| `temporalPublishWorkflowEvent`, `temporalSweepWatches` | ADMIN, WORKFLOW_ADMIN |
+| `temporalWorkflowWatches` | ADMIN, WORKFLOW_ADMIN, WORKFLOW_OPERATOR |
+| `GET /api/temporal/v1/watches` | signed-in user with ADMIN, WORKFLOW_ADMIN or WORKFLOW_OPERATOR, or a platform role |
+| `POST /api/temporal/v1/events` | client key and password only (§5.5) |
+
+- **Connections are per client.** The operations that reach Temporal use the connection assigned
+  to the caller's client in `TEMPORAL_CLIENT_CONNECTIONS` (`services/clientConnections.ts`,
+  README §7.1). A client with none is refused. A client's administrators never use the
+  server-wide connection, and never a `connectionConfig` of their own. Temporal runs carry no
+  client, so a shared connection would let one client act on another's runs.
+- **An assigned connection is exclusive.** It is read only from its own `TEMPORAL_<NAME>_*`
+  variables and is marked `exclusive`. `TemporalClientService` then fills in nothing from client
+  settings or the server-wide credentials.
+- **Platform roles** may supply a `connectionConfig`. It is completed from the server-wide
+  configuration, credentials included, and contacted from the server's network. Without one,
+  they use the client's connection if it has one, else the server-wide connection.
+- **Steps** in a run of a client with a connection use it; a step naming another connection
+  fails. Steps in a client without one keep their own choice or the server-wide connection, but
+  may not use a connection assigned to a client. The watch records the connection, and the
+  bridge reconnects an assigned one from the assignment.
+- Watches belong to a client. Both listings, the callback lookup, the listener's re-read,
+  `unwatch` and a caller's sweep name the watch's client. Only the background sweep, which runs
+  for the server, reads every client's watches.
+- `temporalPublishWorkflowEvent` follows the same rule as the callback route: it publishes only
+  for a pending watch of the caller's client, under that watch's tenant, and answers `false`
+  otherwise.
+- A resolver without an entry in `TEMPORAL_OPERATION_ROLES` stops the resolver map from building,
+  and `graphql/__tests__/TemporalResolvers.access.test.ts` fails for an operation without a rule.
 
 ---
 
@@ -490,7 +555,8 @@ so a completion that happened *while Reactory was down* is published on the firs
    workflows are determinism-constrained (README §7); all Reactory callbacks go through activities.
 4. **Tenant scoping** — watches, publishes, and connections all carry `clientKey`; the engine's
    event subscriptions are tenant-scoped (`event-queue-worker.ts:170`), so a cross-tenant publish
-   simply will not match.
+   simply will not match. A watch is published under its own `clientKey`, and every lookup made
+   for a caller names the caller's client (§5.7).
 
 ---
 
@@ -563,7 +629,8 @@ with a documented cast at the `step.execute()` call site in `YamlStepBody`.
 | Huge Temporal result bloats TData | `resultPath` + 64 KB cap + truncation marker (§7.2) |
 | Temporal cluster unreachable at step time | Step fails with the connection error; per-step `retryPolicy` in YAML maps to engine retry |
 | Wrong tenant's cluster used | Fix G4 (per-config client cache); `connectionKey` resolved against module config, `clientKey` recorded on the watch |
-| Callback route abused to wake arbitrary instances | Partner auth + `temporal.*` event-name allowlist + watch-existence check before publish |
+| A callback names an event no watch of that client waits for | Client key and password required; `temporal.*` event-name allowlist; records and publishes only for a pending watch of the request's client with that workflow id, event name and key, under that watch's tenant; otherwise nothing, with the same answer (§5.5) |
+| A caller acts on another client's watches | Every listing and lookup of a watch names the caller's client; a caller's sweep covers only its client (§5.7) |
 
 ---
 

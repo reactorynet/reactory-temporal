@@ -3,9 +3,15 @@ import TemporalWorkflowWatchModel from '../../models/TemporalWorkflowWatch';
 import {
   ALLOWED_EVENT_PREFIX,
   DEFAULT_SETTLED_EVENT,
+  REPORTABLE_STATUSES,
   TEMPORAL_EVENT_BRIDGE_SERVICE_ID,
   ITemporalEventBridge,
 } from '../../workflow/events';
+import {
+  callerClientKey,
+  connectionForCaller,
+  withRoleRules,
+} from '../../security/temporalAccess';
 
 /** Shape a watch document for the GraphQL layer. */
 const mapWatch = (watch: any) => ({
@@ -26,12 +32,29 @@ const mapWatch = (watch: any) => ({
   ackedAt: watch.ackedAt?.toISOString() ?? null,
 });
 
-const TemporalResolvers: Reactory.Graph.IReactoryResolvers = {
+/** An operation's input without the caller's connectionConfig, which goes separately. */
+const withoutConnection = (input: any) => {
+  if (!input || typeof input !== 'object') return input;
+  const { connectionConfig: _connection, ...rest } = input;
+  return rest;
+};
+
+/**
+ * The resolvers. Every one of them is wrapped by `withRoleRules`, which checks the
+ * operation's role rule (security/temporalAccess.ts) before the resolver runs; a
+ * resolver without a rule stops the module from loading. Operations that reach
+ * Temporal first work out the connection the caller acts through
+ * (`connectionForCaller`): the client's assigned connection, or for a platform role
+ * the server-wide one or one it supplies. That happens before any service is
+ * resolved, and a client without a connection is refused there.
+ */
+const TemporalResolvers = withRoleRules({
   Query: {
     temporalWorkflowStatus: async (_parent: any, { workflowId, runId, connectionConfig }: any, context: Reactory.Server.IReactoryContext) => {
+      const connection = connectionForCaller(connectionConfig, context);
       try {
         const temporalService: TemporalClientService = context.getService('reactory.TemporalClientService@1.0.0');
-        const client = await temporalService.getClient(connectionConfig);
+        const client = await temporalService.getClient(connection);
         const handle = client.workflow.getHandle(workflowId, runId);
         const desc = await handle.describe();
 
@@ -52,9 +75,10 @@ const TemporalResolvers: Reactory.Graph.IReactoryResolvers = {
     },
 
     temporalQueryWorkflow: async (_parent: any, { input }: any, context: Reactory.Server.IReactoryContext) => {
+      const connection = connectionForCaller(input?.connectionConfig, context);
       try {
         const temporalService: TemporalClientService = context.getService('reactory.TemporalClientService@1.0.0');
-        return await temporalService.queryWorkflow(input, input.connectionConfig);
+        return await temporalService.queryWorkflow(withoutConnection(input), connection);
       } catch (error: any) {
         context.log(`Error executing Temporal workflow query: ${error.message}`, { error }, 'error');
         throw error;
@@ -62,10 +86,12 @@ const TemporalResolvers: Reactory.Graph.IReactoryResolvers = {
     },
 
     temporalWorkflowWatches: async (_parent: any, { filter }: any, context: Reactory.Server.IReactoryContext) => {
+      // Scoped to the caller's client: a watch names the workflow instance it can
+      // wake, so it must never be readable across clients.
+      const clientKey = callerClientKey(context);
+      if (!clientKey) return [];
       try {
-        // Scoped to the calling partner: a watch names the workflow instance it can
-        // wake, so it must never be readable across tenants.
-        const query: Record<string, any> = { clientKey: (context.partner as any)?.key };
+        const query: Record<string, any> = { clientKey };
         if (filter?.status) query.status = filter.status;
         if (filter?.workflowId) query.workflowId = filter.workflowId;
         if (filter?.instanceId) query.instanceId = filter.instanceId;
@@ -83,9 +109,10 @@ const TemporalResolvers: Reactory.Graph.IReactoryResolvers = {
     },
 
     temporalPing: async (_parent: any, { connectionConfig }: any, context: Reactory.Server.IReactoryContext) => {
+      const connection = connectionForCaller(connectionConfig, context);
       try {
         const temporalService: TemporalClientService = context.getService('reactory.TemporalClientService@1.0.0');
-        const client = await temporalService.getClient(connectionConfig);
+        const client = await temporalService.getClient(connection);
         await client.workflowService.getSystemInfo({});
         return true;
       } catch (error: any) {
@@ -97,9 +124,10 @@ const TemporalResolvers: Reactory.Graph.IReactoryResolvers = {
 
   Mutation: {
     temporalStartWorkflow: async (_parent: any, { input }: any, context: Reactory.Server.IReactoryContext) => {
+      const connection = connectionForCaller(input?.connectionConfig, context);
       try {
         const temporalService: TemporalClientService = context.getService('reactory.TemporalClientService@1.0.0');
-        const result = await temporalService.startWorkflow(input, input.connectionConfig);
+        const result = await temporalService.startWorkflow(withoutConnection(input), connection);
         return {
           workflowId: result.workflowId,
           runId: result.runId,
@@ -112,9 +140,10 @@ const TemporalResolvers: Reactory.Graph.IReactoryResolvers = {
     },
 
     temporalSignalWorkflow: async (_parent: any, { input }: any, context: Reactory.Server.IReactoryContext) => {
+      const connection = connectionForCaller(input?.connectionConfig, context);
       try {
         const temporalService: TemporalClientService = context.getService('reactory.TemporalClientService@1.0.0');
-        await temporalService.signalWorkflow(input, input.connectionConfig);
+        await temporalService.signalWorkflow(withoutConnection(input), connection);
         return true;
       } catch (error: any) {
         context.log(`Error signaling Temporal workflow: ${error.message}`, { error }, 'error');
@@ -123,9 +152,10 @@ const TemporalResolvers: Reactory.Graph.IReactoryResolvers = {
     },
 
     temporalCancelWorkflow: async (_parent: any, { workflowId, runId, connectionConfig }: any, context: Reactory.Server.IReactoryContext) => {
+      const connection = connectionForCaller(connectionConfig, context);
       try {
         const temporalService: TemporalClientService = context.getService('reactory.TemporalClientService@1.0.0');
-        await temporalService.cancelWorkflow(workflowId, runId, connectionConfig);
+        await temporalService.cancelWorkflow(workflowId, runId, connection);
         return true;
       } catch (error: any) {
         context.log(`Error cancelling Temporal workflow: ${error.message}`, { error }, 'error');
@@ -139,26 +169,33 @@ const TemporalResolvers: Reactory.Graph.IReactoryResolvers = {
       context: Reactory.Server.IReactoryContext,
     ) => {
       const topic = eventName || DEFAULT_SETTLED_EVENT;
-      // Same constraint as the REST callback: this must not become a way to publish
-      // arbitrary events into any workflow in the system.
+      // Same constraints as the REST callback.
       if (typeof topic !== 'string' || !topic.startsWith(ALLOWED_EVENT_PREFIX)) {
         throw new Error(`eventName must begin with "${ALLOWED_EVENT_PREFIX}"`);
       }
       const correlationKey = eventKey || workflowId;
       if (!correlationKey) throw new Error('eventKey (or workflowId) is required');
+      if (data?.status !== undefined && !REPORTABLE_STATUSES.includes(data.status)) {
+        throw new Error(`data.status must be one of: ${REPORTABLE_STATUSES.join(', ')}`);
+      }
+      const clientKey = callerClientKey(context);
+      if (!clientKey) return false;
 
       try {
         const bridge = context.getService(
           TEMPORAL_EVENT_BRIDGE_SERVICE_ID,
         ) as unknown as ITemporalEventBridge;
+        // Publishes only for a waiting watch of the caller's client, under that
+        // watch's tenant; false when there is none.
         const result = await bridge.settleFromCallback({
+          clientKey,
           workflowId: workflowId || correlationKey,
           runId,
           eventName: topic,
           eventKey: correlationKey,
           data: data || {},
         });
-        return result.published;
+        return result.accepted;
       } catch (error: any) {
         context.log(`Error publishing Temporal workflow event: ${error.message}`, { error }, 'error');
         throw error;
@@ -166,11 +203,14 @@ const TemporalResolvers: Reactory.Graph.IReactoryResolvers = {
     },
 
     temporalSweepWatches: async (_parent: any, _args: any, context: Reactory.Server.IReactoryContext) => {
+      const clientKey = callerClientKey(context);
+      if (!clientKey) throw new Error('temporalSweepWatches needs a client');
       try {
         const bridge = context.getService(
           TEMPORAL_EVENT_BRIDGE_SERVICE_ID,
         ) as unknown as ITemporalEventBridge;
-        return await bridge.sweep();
+        // Only the caller's client's watches.
+        return await bridge.sweep({ clientKey });
       } catch (error: any) {
         context.log(`Error sweeping Temporal watches: ${error.message}`, { error }, 'error');
         throw error;
@@ -178,9 +218,10 @@ const TemporalResolvers: Reactory.Graph.IReactoryResolvers = {
     },
 
     temporalTerminateWorkflow: async (_parent: any, { workflowId, reason, runId, connectionConfig }: any, context: Reactory.Server.IReactoryContext) => {
+      const connection = connectionForCaller(connectionConfig, context);
       try {
         const temporalService: TemporalClientService = context.getService('reactory.TemporalClientService@1.0.0');
-        await temporalService.terminateWorkflow(workflowId, reason, runId, connectionConfig);
+        await temporalService.terminateWorkflow(workflowId, reason, runId, connection);
         return true;
       } catch (error: any) {
         context.log(`Error terminating Temporal workflow: ${error.message}`, { error }, 'error');
@@ -188,6 +229,6 @@ const TemporalResolvers: Reactory.Graph.IReactoryResolvers = {
       }
     },
   },
-};
+});
 
-export default TemporalResolvers;
+export default TemporalResolvers as Reactory.Graph.IReactoryResolvers;

@@ -20,6 +20,12 @@ type TemporalWorkflowExecution {
   historyLength: Int
 }
 
+"""
+A connection other than the caller's client's. Accepted only from a holder of a
+platform role (SYSADMIN or SYSTEM); anyone else is refused and should omit it.
+Fields left out are filled in from the server-wide Temporal configuration,
+credentials included.
+"""
 input TemporalConnectionConfigInput {
   address: String
   namespace: String
@@ -59,43 +65,46 @@ type TemporalExecutionResult {
   status: String
 }
 
+# Every operation that reaches Temporal acts through the connection assigned to the
+# caller's client (TEMPORAL_CLIENT_CONNECTIONS); a client without one is refused.
+# Holders of a platform role may use the server-wide connection or supply one.
 extend type Query {
   """
   Queries the status and execution metadata of a Temporal workflow
   """
-  temporalWorkflowStatus(workflowId: String!, runId: String, connectionConfig: TemporalConnectionConfigInput): TemporalWorkflowExecution
+  temporalWorkflowStatus(workflowId: String!, runId: String, connectionConfig: TemporalConnectionConfigInput): TemporalWorkflowExecution @auth(roles: ["ADMIN", "WORKFLOW_ADMIN", "WORKFLOW_OPERATOR", "SYSADMIN", "SYSTEM"])
 
   """
   Executes a read-only query on an active or closed Temporal workflow
   """
-  temporalQueryWorkflow(input: TemporalQueryWorkflowInput!): Any
+  temporalQueryWorkflow(input: TemporalQueryWorkflowInput!): Any @auth(roles: ["ADMIN", "WORKFLOW_ADMIN", "WORKFLOW_OPERATOR", "SYSADMIN", "SYSTEM"])
 
   """
   Tests connection to the configured or default Temporal cluster
   """
-  temporalPing(connectionConfig: TemporalConnectionConfigInput): Boolean!
+  temporalPing(connectionConfig: TemporalConnectionConfigInput): Boolean! @auth(roles: ["ADMIN", "WORKFLOW_ADMIN", "WORKFLOW_OPERATOR", "SYSADMIN", "SYSTEM"])
 }
 
 extend type Mutation {
   """
   Starts a new durable workflow execution on Temporal
   """
-  temporalStartWorkflow(input: TemporalStartWorkflowInput!): TemporalExecutionResult!
+  temporalStartWorkflow(input: TemporalStartWorkflowInput!): TemporalExecutionResult! @auth(roles: ["ADMIN", "WORKFLOW_ADMIN", "SYSADMIN", "SYSTEM"])
 
   """
   Sends an asynchronous signal to a running Temporal workflow
   """
-  temporalSignalWorkflow(input: TemporalSignalWorkflowInput!): Boolean!
+  temporalSignalWorkflow(input: TemporalSignalWorkflowInput!): Boolean! @auth(roles: ["ADMIN", "WORKFLOW_ADMIN", "SYSADMIN", "SYSTEM"])
 
   """
   Requests cancellation of an active Temporal workflow
   """
-  temporalCancelWorkflow(workflowId: String!, runId: String, connectionConfig: TemporalConnectionConfigInput): Boolean!
+  temporalCancelWorkflow(workflowId: String!, runId: String, connectionConfig: TemporalConnectionConfigInput): Boolean! @auth(roles: ["ADMIN", "WORKFLOW_ADMIN", "SYSADMIN", "SYSTEM"])
 
   """
   Terminates an active Temporal workflow immediately with a reason
   """
-  temporalTerminateWorkflow(workflowId: String!, reason: String, runId: String, connectionConfig: TemporalConnectionConfigInput): Boolean!
+  temporalTerminateWorkflow(workflowId: String!, reason: String, runId: String, connectionConfig: TemporalConnectionConfigInput): Boolean! @auth(roles: ["ADMIN", "WORKFLOW_ADMIN", "SYSADMIN", "SYSTEM"])
 }
 
 # ─────────────────────────────────────────────────────────────────────────────────
@@ -152,16 +161,21 @@ input TemporalWatchFilter {
 
 extend type Query {
   """
-  Outstanding Temporal completion watches for the current partner — which runs the
+  Outstanding Temporal completion watches of the caller's client: which runs the
   workflow engine is still waiting on, and whether any delivery was abandoned.
+  A watch names a run's instance and step, so this needs a role that can read any
+  run of the client: ADMIN, WORKFLOW_ADMIN or WORKFLOW_OPERATOR.
   """
-  temporalWorkflowWatches(filter: TemporalWatchFilter): [TemporalWorkflowWatch]
+  temporalWorkflowWatches(filter: TemporalWatchFilter): [TemporalWorkflowWatch] @auth(roles: ["ADMIN", "WORKFLOW_ADMIN", "WORKFLOW_OPERATOR", "SYSADMIN", "SYSTEM"])
 }
 
 extend type Mutation {
   """
-  Publish a Temporal event into the Reactory workflow engine, resuming any step
-  suspended on (eventName, eventKey). eventName must begin with "temporal.".
+  Report a Temporal outcome for a step of the caller's client that waits for it.
+  The event is published only when a watch of the caller's client exists for this
+  workflow id, event name and key and is still waiting; it is published under that
+  watch's tenant. Answers false, and publishes nothing, otherwise.
+  eventName must begin with "temporal.". ADMIN or WORKFLOW_ADMIN.
   """
   temporalPublishWorkflowEvent(
     eventName: String
@@ -169,11 +183,12 @@ extend type Mutation {
     workflowId: String
     runId: String
     data: Any
-  ): Boolean!
+  ): Boolean! @auth(roles: ["ADMIN", "WORKFLOW_ADMIN", "SYSADMIN", "SYSTEM"])
 
   """
-  Run one bridge reconciliation pass immediately (re-attach, re-publish, time out,
-  ack) instead of waiting for the background sweep. Intended for operators.
+  Run one bridge reconciliation pass over the caller's client's watches now
+  (re-attach, re-publish, time out, ack) instead of waiting for the background
+  sweep. ADMIN or WORKFLOW_ADMIN.
   """
-  temporalSweepWatches: TemporalSweepReport!
+  temporalSweepWatches: TemporalSweepReport! @auth(roles: ["ADMIN", "WORKFLOW_ADMIN", "SYSADMIN", "SYSTEM"])
 }

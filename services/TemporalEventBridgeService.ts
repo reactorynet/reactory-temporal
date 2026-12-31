@@ -24,6 +24,13 @@
  *
  * The sweep is single-flighted across pods using the core SchedulerLock collection,
  * so N replicas do not each re-publish the same outcome.
+ *
+ * Access: a watch belongs to the client in its `clientKey` and names a run's
+ * instance and step. Every lookup made for a caller is limited to that caller's
+ * client: the callback settles only a waiting watch of the caller's client, a
+ * caller's sweep touches only its client's watches, and every re-read of a watch
+ * repeats its client. Only the background sweep, which runs for the server, reads
+ * every client's watches.
  */
 
 import Reactory from '@reactorynet/reactory-core';
@@ -32,9 +39,12 @@ import TemporalWorkflowWatchModel, {
   TemporalWorkflowWatchDocument,
 } from '../models/TemporalWorkflowWatch';
 import { TemporalClientService, DEFAULT_MAX_RESULT_BYTES } from './TemporalClientService';
+import { assignedConnectionName, readNamedConnection, sameConnection } from './clientConnections';
 import {
   DEFAULT_SETTLED_EVENT,
   informationalEventFor,
+  ITemporalCallbackInput,
+  ITemporalCallbackResult,
   ITemporalEventBridge,
   ITemporalSweepReport,
 } from '../workflow/events';
@@ -190,8 +200,10 @@ export class TemporalEventBridgeService implements ITemporalEventBridge {
    * Drop a watch. Used when the awaiting step discovers the run already settled and
    * resolves inline, so no event needs to be delivered.
    */
-  async unwatch(workflowId: string, eventKey?: string): Promise<void> {
-    const query: Record<string, any> = { workflowId };
+  async unwatch(workflowId: string, eventKey?: string, clientKey?: string | null): Promise<void> {
+    // Always name the client: an absent key matches only watches that name none,
+    // never every client's watches for this workflow id.
+    const query: Record<string, any> = { workflowId, clientKey: clientKey || null };
     if (eventKey) query.eventKey = eventKey;
     const watches = await TemporalWorkflowWatchModel.find(query).exec();
     for (const watch of watches) {
@@ -223,54 +235,70 @@ export class TemporalEventBridgeService implements ITemporalEventBridge {
 
   /**
    * Record an outcome that arrived from outside this process (the REST callback used
-   * by externally hosted Temporal workers) and deliver it.
+   * by externally hosted Temporal workers, or the GraphQL mutation) and deliver it.
+   *
+   * Only a watch that waits for it is acted on: one of the caller's client, for this
+   * workflow id, event name and key, still `pending`. Its outcome is recorded and
+   * published under the watch's tenant. With no such watch nothing is recorded or
+   * published. The answer is the same whether a matching watch is missing, has
+   * already settled or belongs to another client.
    */
-  async settleFromCallback(input: {
-    workflowId: string;
-    runId?: string;
-    eventName: string;
-    eventKey: string;
-    data: any;
-  }): Promise<{ published: boolean; watchAcked: boolean }> {
-    const watch = await TemporalWorkflowWatchModel.findOne({
-      workflowId: input.workflowId,
-      eventKey: input.eventKey,
-    })
-      .sort({ createdAt: -1 })
-      .exec();
+  async settleFromCallback(input: ITemporalCallbackInput): Promise<ITemporalCallbackResult> {
+    const refused: ITemporalCallbackResult = { accepted: false, watchAcked: false };
+    const clientKey = typeof input?.clientKey === 'string' ? input.clientKey.trim() : '';
+    // Every value goes into the lookup as a plain string, never as an operator.
+    const plain = (value: unknown): value is string => typeof value === 'string' && value.length > 0;
+    if (!clientKey || !plain(input.workflowId) || !plain(input.eventName) || !plain(input.eventKey)) {
+      return refused;
+    }
 
-    // No watch: this is a run Reactory never started (or an informational topic).
-    // Publish it anyway — a YAML author may be waiting with an explicit wait_event
-    // step — but there is nothing to persist or retry against.
+    // Claim the watch and record the outcome in one step: of two callbacks (or a
+    // callback and the in-process listener) racing for the same watch, only one
+    // finds it pending, so the outcome is recorded and published once.
+    const watch = await TemporalWorkflowWatchModel.findOneAndUpdate(
+      {
+        workflowId: input.workflowId,
+        eventKey: input.eventKey,
+        eventName: input.eventName,
+        clientKey,
+        status: 'pending',
+      },
+      {
+        $set: {
+          status: 'settled',
+          settledAt: new Date(),
+          outcome: {
+            status: input.data?.status || 'COMPLETED',
+            result: input.data?.result,
+            failure: input.data?.failure,
+            truncated: input.data?.truncated,
+            bytes: input.data?.bytes,
+          },
+          ...(typeof input.runId === 'string' && input.runId ? { runId: input.runId } : {}),
+        },
+      },
+      { new: true, sort: { createdAt: -1 } },
+    ).exec();
+
     if (!watch) {
-      await this.publish(input.eventName, input.eventKey, input.data);
       this.context.log(
-        `Published unwatched Temporal event '${input.eventName}' (key: ${input.eventKey})`,
+        `Temporal event '${input.eventName}' (key: ${input.eventKey}) matched no waiting watch; nothing published`,
         {},
         'debug',
       );
-      return { published: true, watchAcked: false };
+      return refused;
     }
 
-    const outcome: ITemporalOutcome = {
-      workflowId: input.workflowId,
-      runId: input.runId || watch.runId,
-      status: input.data?.status || 'COMPLETED',
-      result: input.data?.result,
-      failure: input.data?.failure,
-      truncated: input.data?.truncated,
-      bytes: input.data?.bytes,
-    };
-
-    const acked = await this.settle(watch, outcome);
-    return { published: true, watchAcked: acked };
+    this.detachListener(this.watchKey(watch));
+    const acked = await this.attemptPublish(watch);
+    return { accepted: true, watchAcked: acked };
   }
 
   /**
    * One reconciliation pass. Single-flighted across pods: a replica that loses the
    * lock race returns an empty report rather than duplicating the work.
    */
-  async sweep(): Promise<ITemporalSweepReport> {
+  async sweep(options: { clientKey?: string } = {}): Promise<ITemporalSweepReport> {
     const empty: ITemporalSweepReport = {
       reattached: 0,
       republished: 0,
@@ -284,9 +312,12 @@ export class TemporalEventBridgeService implements ITemporalEventBridge {
     }
 
     const report = { ...empty };
+    // A caller's sweep is limited to its client; the background sweep has no
+    // client and reads every watch.
+    const scope: Record<string, any> = options.clientKey ? { clientKey: options.clientKey } : {};
 
     // 1. Pending watches with no live listener — typically after a restart.
-    const pending = await TemporalWorkflowWatchModel.find({ status: 'pending' })
+    const pending = await TemporalWorkflowWatchModel.find({ ...scope, status: 'pending' })
       .sort({ updatedAt: 1 })
       .limit(SWEEP_BATCH_SIZE)
       .exec();
@@ -314,7 +345,7 @@ export class TemporalEventBridgeService implements ITemporalEventBridge {
     }
 
     // 2. Settled-but-unacked watches — the delivery guarantee.
-    const unacked = await TemporalWorkflowWatchModel.find({ status: 'settled' })
+    const unacked = await TemporalWorkflowWatchModel.find({ ...scope, status: 'settled' })
       .sort({ updatedAt: 1 })
       .limit(SWEEP_BATCH_SIZE)
       .exec();
@@ -337,8 +368,15 @@ export class TemporalEventBridgeService implements ITemporalEventBridge {
     return `${watch.workflowId}|${watch.eventKey}|${watch.eventName}|${watch.clientKey || ''}`;
   }
 
-  /** The connection config a watch was registered with. */
+  /**
+   * The connection config a watch was registered with. A watch made through the
+   * connection assigned to its client is read again from that assignment, exactly
+   * as the step used it, so the server-wide credentials or a client setting are
+   * never mixed in.
+   */
   private connectionFor(watch: TemporalWorkflowWatchDocument): ITemporalConnectionConfig | undefined {
+    const assigned = assignedConnectionName(watch.clientKey);
+    if (assigned && sameConnection(watch.connectionKey, assigned)) return readNamedConnection(assigned);
     if (!watch.namespace && !watch.address && !watch.connectionKey) return undefined;
     return {
       namespace: watch.namespace,
@@ -374,7 +412,10 @@ export class TemporalEventBridgeService implements ITemporalEventBridge {
         );
         if (listener.cancelled) return;
         // Re-read: the watch may have been settled or acked elsewhere while we waited.
-        const current = await TemporalWorkflowWatchModel.findById(watch._id).exec();
+        const current = await TemporalWorkflowWatchModel.findOne({
+          _id: watch._id,
+          clientKey: watch.clientKey || null,
+        }).exec();
         if (!current || current.status !== 'pending') return;
         await this.settle(current, outcome);
       } catch (error: any) {
@@ -604,20 +645,22 @@ export class TemporalEventBridgeService implements ITemporalEventBridge {
   }
 
   /**
-   * The tenant to publish under: the awaiting instance's own tenant when known,
-   * falling back to the watch's recorded client key.
+   * The tenant to publish under: the watch's own client. A watch that names no
+   * client (written before watches carried one) falls back to the awaiting
+   * instance's tenant.
    */
   private async resolveTenant(watch: TemporalWorkflowWatchDocument): Promise<string | undefined> {
+    if (watch.clientKey) return watch.clientKey;
     if (watch.instanceId) {
       try {
         const workflowService: any = this.context.getService(WORKFLOW_SERVICE_ID);
         const instance = await workflowService?.getWorkflowHistoryById(watch.instanceId);
         if (instance?.tenantId) return instance.tenantId;
       } catch {
-        /* fall through to the recorded client key */
+        /* no tenant known: publish under the caller's own client */
       }
     }
-    return watch.clientKey || undefined;
+    return undefined;
   }
 
   /** Exponential backoff gate for republication. */

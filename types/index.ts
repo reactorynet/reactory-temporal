@@ -17,6 +17,12 @@ export interface ITemporalConnectionConfig {
    * documented on TemporalClientService.resolveConnectionConfig.
    */
   connectionKey?: string;
+  /**
+   * Use exactly this configuration: nothing is filled in from a client's settings
+   * or the server-wide variables. Set for a connection assigned to a client
+   * (services/clientConnections.ts).
+   */
+  exclusive?: boolean;
 }
 
 export interface ITemporalStartWorkflowInput {
