@@ -8,35 +8,54 @@
  * directives, a tenant that pinned the directive's legacy mode).
  *
  * The rules:
- * - Operations that start, signal, cancel, terminate, query or describe a Temporal
- *   workflow, ping a cluster, publish a workflow-engine event or sweep watches act
- *   with the server's network position and its Temporal credentials. They are for
- *   workflow administrators of the client (ADMIN, WORKFLOW_ADMIN).
- * - Reading watches also allows workflow operators (WORKFLOW_OPERATOR): a watch
- *   names a run's instance id and step id, and administrators and operators are
- *   the roles that can read any run of their client.
- * - A caller-supplied `connectionConfig` is accepted only from a holder of a
- *   platform role (SYSADMIN or SYSTEM on the user record). Everyone else acts
- *   through the module's own configuration.
+ * - Starting, signalling, cancelling and terminating a Temporal workflow are for
+ *   workflow administrators of the client (ADMIN, WORKFLOW_ADMIN). Querying and
+ *   describing a workflow and pinging the cluster are read-only and also allow
+ *   workflow operators (WORKFLOW_OPERATOR).
+ * - A client's administrators and operators act only through the Temporal
+ *   connection assigned to their client (services/clientConnections.ts): never the
+ *   server-wide connection, never one they name. A client with no connection
+ *   assigned is refused. Temporal runs carry no client, so this is what keeps one
+ *   client's administrators away from another client's runs.
+ * - Holders of a platform role (SYSADMIN, SYSTEM on the user record) may use the
+ *   server-wide connection and may supply a `connectionConfig`.
+ * - Publishing a workflow-engine event and sweeping watches act only on the
+ *   caller's client's watches: ADMIN, WORKFLOW_ADMIN.
+ * - Reading watches also allows WORKFLOW_OPERATOR: a watch names a run's instance
+ *   id and step id, and administrators and operators are the roles that can read
+ *   any run of their client.
+ * - Platform roles are admitted to every operation.
  * - A plain signed-in user and an anonymous caller get nothing.
  *
- * Roles are checked in the request's client (`context.hasRole(role)`), the same
- * rule as the `@auth` directive's TENANT scope.
+ * Client roles are checked in the request's client (`context.hasRole(role)`), the
+ * same rule as the `@auth` directive's TENANT scope; the server's `User.hasRole`
+ * also answers yes for a platform role held on the user record.
  */
 import { GraphQLError } from 'graphql';
+import { ITemporalConnectionConfig } from '../types';
+import { clientConnection, TemporalConnectionUnavailableError } from '../services/clientConnections';
 
-/** Workflow administrators of a client. */
-export const TEMPORAL_ADMIN_ROLES: readonly string[] = Object.freeze(['ADMIN', 'WORKFLOW_ADMIN']);
+/**
+ * Platform roles, carried on the user record rather than on a client membership.
+ * The server defines the same set as `WORKFLOW_PLATFORM_ROLES` (and
+ * `isPlatformPrincipal`) in `src/modules/reactory-core/workflow/access/policy.ts`;
+ * it is repeated here so the module loads on servers without that file.
+ */
+export const TEMPORAL_PLATFORM_ROLES: readonly string[] = Object.freeze(['SYSADMIN', 'SYSTEM']);
 
-/** Roles that can read any run of their client, and so the watches that name them. */
-export const TEMPORAL_WATCH_READER_ROLES: readonly string[] = Object.freeze([
+/** Workflow administrators of a client, and the platform roles. */
+export const TEMPORAL_ADMIN_ROLES: readonly string[] = Object.freeze(['ADMIN', 'WORKFLOW_ADMIN', ...TEMPORAL_PLATFORM_ROLES]);
+
+/**
+ * Roles that can read any run of their client, and so the watches that name them
+ * and the read-only Temporal operations; and the platform roles.
+ */
+export const TEMPORAL_READER_ROLES: readonly string[] = Object.freeze([
   'ADMIN',
   'WORKFLOW_ADMIN',
   'WORKFLOW_OPERATOR',
+  ...TEMPORAL_PLATFORM_ROLES,
 ]);
-
-/** Platform roles, carried on the user record rather than on a client membership. */
-export const TEMPORAL_PLATFORM_ROLES: readonly string[] = Object.freeze(['SYSADMIN', 'SYSTEM']);
 
 /**
  * The role rule of every GraphQL operation the module defines. An operation that
@@ -45,10 +64,10 @@ export const TEMPORAL_PLATFORM_ROLES: readonly string[] = Object.freeze(['SYSADM
  */
 export const TEMPORAL_OPERATION_ROLES: Readonly<Record<string, readonly string[]>> = Object.freeze({
   // Query
-  temporalWorkflowStatus: TEMPORAL_ADMIN_ROLES,
-  temporalQueryWorkflow: TEMPORAL_ADMIN_ROLES,
-  temporalPing: TEMPORAL_ADMIN_ROLES,
-  temporalWorkflowWatches: TEMPORAL_WATCH_READER_ROLES,
+  temporalWorkflowStatus: TEMPORAL_READER_ROLES,
+  temporalQueryWorkflow: TEMPORAL_READER_ROLES,
+  temporalPing: TEMPORAL_READER_ROLES,
+  temporalWorkflowWatches: TEMPORAL_READER_ROLES,
   // Mutation
   temporalStartWorkflow: TEMPORAL_ADMIN_ROLES,
   temporalSignalWorkflow: TEMPORAL_ADMIN_ROLES,
@@ -101,7 +120,9 @@ export function holdsAnyRole(
   context: Reactory.Server.IReactoryContext | null | undefined,
   roles: readonly string[],
 ): boolean {
-  if (!context || typeof context.hasRole !== 'function') return false;
+  if (!context) return false;
+  if (roles.some((role) => TEMPORAL_PLATFORM_ROLES.includes(role)) && holdsPlatformRole(context)) return true;
+  if (typeof context.hasRole !== 'function') return false;
   return roles.some((role) => {
     try {
       return context.hasRole(role) === true;
@@ -151,19 +172,37 @@ export function namesConnection(connectionConfig: unknown): boolean {
 }
 
 /**
- * Throws unless the caller may choose the Temporal connection. A caller-supplied
- * address is used with the server's own Temporal credentials and from its network
- * position, so only a platform role may supply one; everyone else gets the
- * module's configuration.
+ * The Temporal connection the caller acts through, checked before anything is
+ * contacted:
+ * - a `connectionConfig` the caller supplies: platform roles only, used as given
+ *   (the client service fills in what it leaves out from the server-wide
+ *   configuration, credentials included);
+ * - otherwise the connection assigned to the caller's client;
+ * - otherwise, for a platform role, the server-wide connection (undefined);
+ * - otherwise refused, with the reason.
  */
-export function assertConnectionChoiceAllowed(
+export function connectionForCaller(
   connectionConfig: unknown,
   context: Reactory.Server.IReactoryContext | null | undefined,
-): void {
-  if (!namesConnection(connectionConfig)) return;
-  if (!holdsPlatformRole(context)) {
-    throw forbidden('connectionConfig may be supplied only by a platform administrator; omit it to use the configured connection');
+): ITemporalConnectionConfig | undefined {
+  const platform = holdsPlatformRole(context);
+  if (namesConnection(connectionConfig)) {
+    if (!platform) {
+      throw forbidden('connectionConfig may be supplied only by a platform administrator; omit it to use your client\'s connection');
+    }
+    const { exclusive: _ignored, ...given } = connectionConfig as ITemporalConnectionConfig;
+    return given;
   }
+  let own: ITemporalConnectionConfig | null;
+  try {
+    own = clientConnection(callerClientKey(context));
+  } catch (error) {
+    if (error instanceof TemporalConnectionUnavailableError) throw forbidden(error.message);
+    throw error;
+  }
+  if (own) return own;
+  if (platform) return undefined;
+  throw forbidden('No Temporal connection is assigned to this client; ask the server operator to assign one');
 }
 
 type Resolver = (parent: any, args: any, context: Reactory.Server.IReactoryContext, info?: any) => any;

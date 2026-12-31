@@ -350,8 +350,7 @@ export class TemporalWorkflowStep extends BaseTemporalStep {
     // differ (they do: a workflow started without a partner runs under the
     // engine's default tenant while the step executes under the system context).
     // The watch belongs to this client, and is looked up again only within it.
-    const clientKey: string | undefined =
-      (context.workflow as any)?.tenantId || (context.reactoryContext?.partner as any)?.key;
+    const clientKey: string | undefined = this.runClientKey(context);
 
     // Register the watch BEFORE the terminal pre-check: if the run settles between
     // the check and the suspend, the watch is already in place to publish it, and

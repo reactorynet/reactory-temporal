@@ -128,7 +128,9 @@ export class TemporalClientService {
   /**
    * Resolve the effective connection configuration.
    *
-   * Resolution order (first hit wins per field):
+   * A config marked `exclusive` (a connection assigned to a client) is used as given.
+   *
+   * Otherwise, resolution order (first hit wins per field):
    *   1. the explicit `config` argument
    *   2. the active partner's setting named `temporal/<connectionKey>` or `<connectionKey>`
    *      (shape: `{ data: { address, namespace, apiKey, tls } }` or a plain address string)
@@ -137,6 +139,19 @@ export class TemporalClientService {
    *   5. localhost:7233 / default
    */
   public resolveConnectionConfig(config?: ITemporalConnectionConfig): ITemporalConnectionConfig {
+    // A connection assigned to a client is complete as given: filling in a client
+    // setting or the server-wide credentials would send them to that client's
+    // cluster, or let a client's settings redirect its connection.
+    if (config?.exclusive) {
+      return {
+        connectionKey: config.connectionKey,
+        address: config.address,
+        namespace: config.namespace,
+        apiKey: config.apiKey,
+        tls: config.tls,
+        exclusive: true,
+      };
+    }
     const key = config?.connectionKey;
     const fromSetting = key ? this.readPartnerSetting(key) : undefined;
     const envPrefix = key ? `TEMPORAL_${key.toUpperCase().replace(/[^A-Z0-9]/g, '_')}` : null;

@@ -258,38 +258,56 @@ query Watches {
 
 Every GraphQL operation has a role rule. It is written on the field with `@auth` in
 `graphql/schema/Temporal.graphql` and checked again in the resolver
-(`security/temporalAccess.ts`) before anything is contacted. Roles are checked in the
-request's client. An anonymous caller and a signed-in user without one of the roles
-get nothing.
+(`security/temporalAccess.ts`) before anything is contacted. Client roles are
+checked in the request's client. Platform roles (SYSADMIN or SYSTEM on the user
+record) are admitted to every operation. An anonymous caller and a signed-in user
+without one of the roles get nothing.
 
-| Operation | Roles in the client |
-|---|---|
-| `temporalWorkflowStatus`, `temporalQueryWorkflow`, `temporalPing` | ADMIN, WORKFLOW_ADMIN |
-| `temporalStartWorkflow`, `temporalSignalWorkflow`, `temporalCancelWorkflow`, `temporalTerminateWorkflow` | ADMIN, WORKFLOW_ADMIN |
-| `temporalPublishWorkflowEvent`, `temporalSweepWatches` | ADMIN, WORKFLOW_ADMIN |
-| `temporalWorkflowWatches` | ADMIN, WORKFLOW_ADMIN, WORKFLOW_OPERATOR |
+| Operation | Roles in the client | Connection |
+|---|---|---|
+| `temporalStartWorkflow`, `temporalSignalWorkflow`, `temporalCancelWorkflow`, `temporalTerminateWorkflow` | ADMIN, WORKFLOW_ADMIN | the client's |
+| `temporalWorkflowStatus`, `temporalQueryWorkflow`, `temporalPing` | ADMIN, WORKFLOW_ADMIN, WORKFLOW_OPERATOR | the client's |
+| `temporalPublishWorkflowEvent`, `temporalSweepWatches` | ADMIN, WORKFLOW_ADMIN | none: the client's watches |
+| `temporalWorkflowWatches` | ADMIN, WORKFLOW_ADMIN, WORKFLOW_OPERATOR | none: the client's watches |
 
-Why these roles:
+**Each client acts through its own connection.** Temporal runs carry no client. Any
+caller using a connection can act on every run that connection's credentials reach.
+So the operations that reach Temporal use the connection the operator assigned to
+the caller's client (section 7.1):
 
-- Operations that start, signal, cancel, terminate, query or describe a Temporal
-  workflow, ping a cluster, publish a workflow-engine event or sweep watches act with
-  the server's network position and its Temporal credentials. They are for workflow
-  administrators of the client.
-- A watch names a run's instance id and step id. Reading watches needs a role that
-  can read any run of the client: the administrators and workflow operators.
+- a client's administrators and operators never use the server-wide connection, and
+  never one they name;
+- a client with no connection assigned is refused all of these operations, with the
+  reason;
+- the client's YAML workflows start and act on their Temporal runs through the same
+  connection, so its administrators see the runs their workflows started.
+
+**Platform roles** may use the server-wide connection and may supply a
+`connectionConfig`. Without one, they use the client's connection if it has one,
+else the server-wide connection. A supplied `connectionConfig` is completed from
+the server-wide configuration. Whatever it leaves out comes from `TEMPORAL_*`:
+- the namespace;
+- the API key, sent as a bearer token to the address they name;
+- the TLS client certificate from `TEMPORAL_TLS_*`, presented to that address (the
+  private key itself is not sent).
+
+The server connects to that address from its own network. So a platform role can
+make the server present its own Temporal credentials to any host. That is part of
+what the role is trusted with.
+
+**Why these roles.**
+- A watch names a run's instance id and step id. Reading watches, and the read-only
+  Temporal operations, need a role that can read any run of the client: the
+  administrators and workflow operators.
+- Starting, signalling, cancelling and terminating need a workflow administrator.
 
 More rules:
 
-- **connectionConfig.** A caller-supplied `connectionConfig` is accepted only from a
-  user who holds a platform role (SYSADMIN or SYSTEM on the user record). Everyone
-  else is refused and should leave it out; the module's configuration (section 7) is
-  used. A supplied address would be contacted from the server's network, with the
-  server's Temporal credentials.
 - **Watches belong to a client.** Both listings and every lookup of a watch are
   limited to the caller's client.
 - **Publishing an event.** `temporalPublishWorkflowEvent` publishes only when a
-  watch of the caller's client exists for that workflow id, event name and key and is
-  still waiting. The event is published under that watch's tenant. Otherwise it
+  watch of the caller's client exists for that workflow id, event name and key and
+  is still waiting. The event is published under that watch's tenant. Otherwise it
   publishes nothing and answers `false`.
 - **Sweeping.** `temporalSweepWatches` reconciles only the caller's client's
   watches. The background sweep, which runs for the server, covers every client.
@@ -417,13 +435,56 @@ podman-compose -f docker/config/docker-compose-temporal.yaml down
 | `TEMPORAL_TLS_SERVER_NAME` | *(optional)* | SNI override for TLS host-name checking. |
 | `TEMPORAL_TASK_QUEUE` | `b2b-payouts-queue` | Default task queue for worker listeners. |
 | `TEMPORAL_<KEY>_ADDRESS` | *(optional)* | Address for the named connection `<key>` (e.g. `TEMPORAL_PAYMENTS_ADDRESS`), used by a step's `connectionKey`. Also `_NAMESPACE` and `_API_KEY`. |
+| `TEMPORAL_CLIENT_CONNECTIONS` | *(none)* | The connection of each client, `clientKey=CONNECTION,…` (section 7.1). A client without one cannot use the Temporal operations. |
 | `TEMPORAL_BRIDGE_SWEEP_INTERVAL_MS` | `30000` | Cadence of the bridge's reconciliation sweep. |
 | `REACTORY_API_URL` | *(worker-side)* | Base URL `notifyReactoryActivity` posts callbacks to. |
 | `REACTORY_CLIENT_KEY` / `REACTORY_CLIENT_PWD` | *(worker-side)* | Credentials for that callback. |
 
-Connection resolution order for a step's `connectionKey`: explicit `connection` config →
-partner setting `temporal/<key>` → `TEMPORAL_<KEY>_*` → `TEMPORAL_*` → `localhost:7233`.
 A certificate value may be either a filesystem path or the PEM contents themselves.
+
+### 7.1 A connection for each client
+
+```bash
+TEMPORAL_CLIENT_CONNECTIONS="acme=ACME_TEMPORAL,globex=GLOBEX_TEMPORAL"
+TEMPORAL_ACME_TEMPORAL_ADDRESS=temporal-acme.internal:7233
+TEMPORAL_ACME_TEMPORAL_NAMESPACE=acme
+TEMPORAL_ACME_TEMPORAL_API_KEY=…          # optional
+TEMPORAL_ACME_TEMPORAL_TLS_CERT_PATH=…    # optional, also _TLS_KEY_PATH, _TLS_CA_PATH, _TLS_SERVER_NAME
+```
+
+- **`TEMPORAL_CLIENT_CONNECTIONS`** assigns a named connection to each client, as
+  `clientKey=CONNECTION` pairs. If a client is named twice, its first entry counts.
+- **An assigned connection is read from its own `TEMPORAL_<CONNECTION>_*` variables
+  only.** Address and namespace are required. Nothing is filled in from the
+  server-wide `TEMPORAL_*` variables or from a client's settings, so the server-wide
+  credentials are never sent to a client's cluster. If the address or namespace is
+  missing, the client is refused, with the variable to set.
+- **Who can set the assignment.** It is server configuration, set by the operator.
+  A client's administrators can write the client's settings, so the assignment does
+  not live there. At run time, environment variables can be changed only by an
+  administrator of every client or a system administrator, and only declared ones.
+  `TEMPORAL_CLIENT_CONNECTIONS` is declared as secret. The per-connection variables
+  are not declared, so no operation lists or returns them.
+- **Workflow steps in a client with a connection.** Steps in that client's runs use
+  the connection. A step that names another connection (`connectionKey`,
+  `connection` or `namespace`) fails. Naming the client's own `connectionKey` is
+  allowed.
+- **Workflow steps in a client without a connection** keep today's behaviour. A step
+  may name a connection, or use the server-wide one. It may not use a connection
+  assigned to a client. For such a step, a named connection is resolved in this
+  order: the step's `connection` config, then the partner setting
+  `temporal/<key>`, then `TEMPORAL_<KEY>_*`, then `TEMPORAL_*`, then
+  `localhost:7233`.
+- **Assigning a connection to a client that already has runs.** Watches made earlier
+  keep the connection they were made on. New steps, including a `temporal_await` on a
+  run started earlier, use the client's connection.
+
+> **Separating clients.** Two clients assigned the same connection, or connections
+> that reach the same namespace with the same credentials, can act on each other's
+> runs. Give each client its own connection, or at least its own namespace with
+> credentials that reach only that namespace. Make sure the server-wide credentials
+> (`TEMPORAL_API_KEY`, `TEMPORAL_TLS_*`) do not reach the clients' namespaces either:
+> platform roles and the workflows of clients without a connection use them.
 
 ---
 

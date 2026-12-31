@@ -248,6 +248,47 @@ describe('TemporalEventBridgeService access', () => {
     });
   });
 
+  describe('reconnecting a watch', () => {
+    const env: Record<string, string> = {
+      TEMPORAL_CLIENT_CONNECTIONS: 'acme=ACME_T',
+      TEMPORAL_ACME_T_ADDRESS: 'acme.temporal.internal:7233',
+      TEMPORAL_ACME_T_NAMESPACE: 'acme',
+    };
+    const saved = { ...process.env };
+    beforeEach(() => Object.assign(process.env, env));
+    afterEach(() => {
+      Object.keys(env).forEach((key) => {
+        if (key in saved) process.env[key] = saved[key];
+        else delete process.env[key];
+      });
+    });
+
+    it('a watch made through its client\'s connection is reconciled through that connection, as configured', async () => {
+      const temporal = fakeTemporalService('RUNNING');
+      const bridge = makeBridge(fakeWorkflowService(), temporal);
+      addFakeWatch(watchFields({ clientKey: 'acme', connectionKey: 'ACME_T', address: 'stale.example:7233', namespace: 'stale' }));
+
+      await bridge.sweep({ clientKey: 'acme' });
+
+      expect(temporal.describeWorkflow).toHaveBeenCalledWith('batch_1', undefined, expect.objectContaining({
+        connectionKey: 'ACME_T',
+        address: 'acme.temporal.internal:7233',
+        namespace: 'acme',
+        exclusive: true,
+      }));
+    });
+
+    it('an older watch made on the server-wide connection keeps it', async () => {
+      const temporal = fakeTemporalService('RUNNING');
+      const bridge = makeBridge(fakeWorkflowService(), temporal);
+      addFakeWatch(watchFields({ clientKey: 'acme' }));
+
+      await bridge.sweep({ clientKey: 'acme' });
+
+      expect(temporal.describeWorkflow).toHaveBeenCalledWith('batch_1', undefined, undefined);
+    });
+  });
+
   describe('re-reads and unwatch name the watch\'s client', () => {
     it('the listener re-reads its watch within the watch\'s client', async () => {
       const workflow = fakeWorkflowService();

@@ -32,6 +32,7 @@ const mockUsers: Record<string, any> = {
   operator: { _id: 'u-op', memberships: { acme: ['USER', 'WORKFLOW_OPERATOR'] } },
   admin: { _id: 'u-admin', memberships: { acme: ['USER', 'ADMIN'] } },
   globexAdmin: { _id: 'u-gadmin', memberships: { globex: ['USER', 'ADMIN'] } },
+  platform: { _id: 'u-sys', roles: ['SYSADMIN'], memberships: {} },
 };
 
 jest.mock('passport', () => ({
@@ -135,7 +136,7 @@ describe('Temporal REST routes', () => {
       expect(response.status).toBe(403);
     });
 
-    it.each(['operator', 'admin'])('lists only acme\'s watches for an acme %s', async (user) => {
+    it.each(['operator', 'admin', 'platform'])('lists only acme\'s watches for %s, calling in acme', async (user) => {
       const response = await request(app).get('/api/temporal/v1/watches').set('x-client-key', 'acme').set('x-test-user', user);
       expect(response.status).toBe(200);
       expect(response.body.data.map((watch: any) => watch.workflowId)).toEqual(['batch_a']);

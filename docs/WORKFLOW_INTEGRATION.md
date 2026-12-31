@@ -427,21 +427,34 @@ completion.
 ### 5.7 Who may call what
 
 Every GraphQL operation has a role rule, written on the field with `@auth` and checked again in
-the resolver (`security/temporalAccess.ts`) before anything is contacted. Roles are checked in the
-request's client. An anonymous caller and a signed-in user without one of the roles get nothing.
+the resolver (`security/temporalAccess.ts`) before anything is contacted. Client roles are checked
+in the request's client. Platform roles (SYSADMIN or SYSTEM on the user record) are admitted
+everywhere. An anonymous caller and a signed-in user without one of the roles get nothing.
 
 | Operation | Roles in the client |
 |---|---|
-| `temporalWorkflowStatus`, `temporalQueryWorkflow`, `temporalPing` | ADMIN, WORKFLOW_ADMIN |
 | `temporalStartWorkflow`, `temporalSignalWorkflow`, `temporalCancelWorkflow`, `temporalTerminateWorkflow` | ADMIN, WORKFLOW_ADMIN |
+| `temporalWorkflowStatus`, `temporalQueryWorkflow`, `temporalPing` | ADMIN, WORKFLOW_ADMIN, WORKFLOW_OPERATOR |
 | `temporalPublishWorkflowEvent`, `temporalSweepWatches` | ADMIN, WORKFLOW_ADMIN |
 | `temporalWorkflowWatches` | ADMIN, WORKFLOW_ADMIN, WORKFLOW_OPERATOR |
-| `GET /api/temporal/v1/watches` | signed-in user with ADMIN, WORKFLOW_ADMIN or WORKFLOW_OPERATOR |
+| `GET /api/temporal/v1/watches` | signed-in user with ADMIN, WORKFLOW_ADMIN or WORKFLOW_OPERATOR, or a platform role |
 | `POST /api/temporal/v1/events` | client key and password only (§5.5) |
 
-- A caller-supplied `connectionConfig` is accepted only from a holder of a platform role
-  (SYSADMIN or SYSTEM on the user record); anyone else is refused and uses the module's
-  configuration.
+- **Connections are per client.** The operations that reach Temporal use the connection assigned
+  to the caller's client in `TEMPORAL_CLIENT_CONNECTIONS` (`services/clientConnections.ts`,
+  README §7.1). A client with none is refused. A client's administrators never use the
+  server-wide connection, and never a `connectionConfig` of their own. Temporal runs carry no
+  client, so a shared connection would let one client act on another's runs.
+- **An assigned connection is exclusive.** It is read only from its own `TEMPORAL_<NAME>_*`
+  variables and is marked `exclusive`. `TemporalClientService` then fills in nothing from client
+  settings or the server-wide credentials.
+- **Platform roles** may supply a `connectionConfig`. It is completed from the server-wide
+  configuration, credentials included, and contacted from the server's network. Without one,
+  they use the client's connection if it has one, else the server-wide connection.
+- **Steps** in a run of a client with a connection use it; a step naming another connection
+  fails. Steps in a client without one keep their own choice or the server-wide connection, but
+  may not use a connection assigned to a client. The watch records the connection, and the
+  bridge reconnects an assigned one from the assignment.
 - Watches belong to a client. Both listings, the callback lookup, the listener's re-read,
   `unwatch` and a caller's sweep name the watch's client. Only the background sweep, which runs
   for the server, reads every client's watches.

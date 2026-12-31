@@ -31,7 +31,7 @@ import {
 } from '../workflow/events';
 import TemporalWorkflowWatchModel from '../models/TemporalWorkflowWatch';
 import { requireSignedInUser, requireAnyRole } from './routeAccess';
-import { TEMPORAL_WATCH_READER_ROLES } from '../security/temporalAccess';
+import { TEMPORAL_READER_ROLES } from '../security/temporalAccess';
 
 const router = express.Router();
 
@@ -133,9 +133,9 @@ router.post('/events', async (req: any, res: Response) => {
  * @description Operational visibility into outstanding completion watches of the
  *              request's client — which runs the engine is still waiting on, and
  *              whether any delivery has been abandoned.
- * @access Signed-in user with ADMIN, WORKFLOW_ADMIN or WORKFLOW_OPERATOR in the client
+ * @access Signed-in user with ADMIN, WORKFLOW_ADMIN or WORKFLOW_OPERATOR in the client, or a platform role
  */
-router.get('/watches', requireSignedInUser, requireAnyRole(TEMPORAL_WATCH_READER_ROLES), async (req: any, res: Response) => {
+router.get('/watches', requireSignedInUser, requireAnyRole(TEMPORAL_READER_ROLES), async (req: any, res: Response) => {
   const partner = req.partner;
   const clientKey = partner?.key ? String(partner.key) : '';
   if (!clientKey) {

@@ -19,6 +19,11 @@ const env = [
     secret: true,
   },
   {
+    key: 'TEMPORAL_CLIENT_CONNECTIONS',
+    description: 'Temporal connection of each client, as clientKey=CONNECTION pairs separated by commas. A client with one acts, and starts its workflows\' runs, only through TEMPORAL_<CONNECTION>_ADDRESS, _NAMESPACE, _API_KEY and _TLS_* (address and namespace required, nothing filled in from the server-wide variables). A client without one cannot use the Temporal operations; its workflows use the server-wide connection. Give each client its own connection, or at least its own namespace.',
+    secret: true,
+  },
+  {
     key: 'TEMPORAL_TASK_QUEUE',
     description: 'Temporal task queue used when a workflow step does not name one.',
   },

@@ -21,8 +21,10 @@ type TemporalWorkflowExecution {
 }
 
 """
-A connection other than the configured one. Accepted only from a holder of a
+A connection other than the caller's client's. Accepted only from a holder of a
 platform role (SYSADMIN or SYSTEM); anyone else is refused and should omit it.
+Fields left out are filled in from the server-wide Temporal configuration,
+credentials included.
 """
 input TemporalConnectionConfigInput {
   address: String
@@ -63,43 +65,46 @@ type TemporalExecutionResult {
   status: String
 }
 
+# Every operation that reaches Temporal acts through the connection assigned to the
+# caller's client (TEMPORAL_CLIENT_CONNECTIONS); a client without one is refused.
+# Holders of a platform role may use the server-wide connection or supply one.
 extend type Query {
   """
   Queries the status and execution metadata of a Temporal workflow
   """
-  temporalWorkflowStatus(workflowId: String!, runId: String, connectionConfig: TemporalConnectionConfigInput): TemporalWorkflowExecution @auth(roles: ["ADMIN", "WORKFLOW_ADMIN"])
+  temporalWorkflowStatus(workflowId: String!, runId: String, connectionConfig: TemporalConnectionConfigInput): TemporalWorkflowExecution @auth(roles: ["ADMIN", "WORKFLOW_ADMIN", "WORKFLOW_OPERATOR", "SYSADMIN", "SYSTEM"])
 
   """
   Executes a read-only query on an active or closed Temporal workflow
   """
-  temporalQueryWorkflow(input: TemporalQueryWorkflowInput!): Any @auth(roles: ["ADMIN", "WORKFLOW_ADMIN"])
+  temporalQueryWorkflow(input: TemporalQueryWorkflowInput!): Any @auth(roles: ["ADMIN", "WORKFLOW_ADMIN", "WORKFLOW_OPERATOR", "SYSADMIN", "SYSTEM"])
 
   """
   Tests connection to the configured or default Temporal cluster
   """
-  temporalPing(connectionConfig: TemporalConnectionConfigInput): Boolean! @auth(roles: ["ADMIN", "WORKFLOW_ADMIN"])
+  temporalPing(connectionConfig: TemporalConnectionConfigInput): Boolean! @auth(roles: ["ADMIN", "WORKFLOW_ADMIN", "WORKFLOW_OPERATOR", "SYSADMIN", "SYSTEM"])
 }
 
 extend type Mutation {
   """
   Starts a new durable workflow execution on Temporal
   """
-  temporalStartWorkflow(input: TemporalStartWorkflowInput!): TemporalExecutionResult! @auth(roles: ["ADMIN", "WORKFLOW_ADMIN"])
+  temporalStartWorkflow(input: TemporalStartWorkflowInput!): TemporalExecutionResult! @auth(roles: ["ADMIN", "WORKFLOW_ADMIN", "SYSADMIN", "SYSTEM"])
 
   """
   Sends an asynchronous signal to a running Temporal workflow
   """
-  temporalSignalWorkflow(input: TemporalSignalWorkflowInput!): Boolean! @auth(roles: ["ADMIN", "WORKFLOW_ADMIN"])
+  temporalSignalWorkflow(input: TemporalSignalWorkflowInput!): Boolean! @auth(roles: ["ADMIN", "WORKFLOW_ADMIN", "SYSADMIN", "SYSTEM"])
 
   """
   Requests cancellation of an active Temporal workflow
   """
-  temporalCancelWorkflow(workflowId: String!, runId: String, connectionConfig: TemporalConnectionConfigInput): Boolean! @auth(roles: ["ADMIN", "WORKFLOW_ADMIN"])
+  temporalCancelWorkflow(workflowId: String!, runId: String, connectionConfig: TemporalConnectionConfigInput): Boolean! @auth(roles: ["ADMIN", "WORKFLOW_ADMIN", "SYSADMIN", "SYSTEM"])
 
   """
   Terminates an active Temporal workflow immediately with a reason
   """
-  temporalTerminateWorkflow(workflowId: String!, reason: String, runId: String, connectionConfig: TemporalConnectionConfigInput): Boolean! @auth(roles: ["ADMIN", "WORKFLOW_ADMIN"])
+  temporalTerminateWorkflow(workflowId: String!, reason: String, runId: String, connectionConfig: TemporalConnectionConfigInput): Boolean! @auth(roles: ["ADMIN", "WORKFLOW_ADMIN", "SYSADMIN", "SYSTEM"])
 }
 
 # ─────────────────────────────────────────────────────────────────────────────────
@@ -161,7 +166,7 @@ extend type Query {
   A watch names a run's instance and step, so this needs a role that can read any
   run of the client: ADMIN, WORKFLOW_ADMIN or WORKFLOW_OPERATOR.
   """
-  temporalWorkflowWatches(filter: TemporalWatchFilter): [TemporalWorkflowWatch] @auth(roles: ["ADMIN", "WORKFLOW_ADMIN", "WORKFLOW_OPERATOR"])
+  temporalWorkflowWatches(filter: TemporalWatchFilter): [TemporalWorkflowWatch] @auth(roles: ["ADMIN", "WORKFLOW_ADMIN", "WORKFLOW_OPERATOR", "SYSADMIN", "SYSTEM"])
 }
 
 extend type Mutation {
@@ -178,12 +183,12 @@ extend type Mutation {
     workflowId: String
     runId: String
     data: Any
-  ): Boolean! @auth(roles: ["ADMIN", "WORKFLOW_ADMIN"])
+  ): Boolean! @auth(roles: ["ADMIN", "WORKFLOW_ADMIN", "SYSADMIN", "SYSTEM"])
 
   """
   Run one bridge reconciliation pass over the caller's client's watches now
   (re-attach, re-publish, time out, ack) instead of waiting for the background
   sweep. ADMIN or WORKFLOW_ADMIN.
   """
-  temporalSweepWatches: TemporalSweepReport! @auth(roles: ["ADMIN", "WORKFLOW_ADMIN"])
+  temporalSweepWatches: TemporalSweepReport! @auth(roles: ["ADMIN", "WORKFLOW_ADMIN", "SYSADMIN", "SYSTEM"])
 }

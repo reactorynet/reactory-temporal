@@ -8,8 +8,8 @@ import {
   ITemporalEventBridge,
 } from '../../workflow/events';
 import {
-  assertConnectionChoiceAllowed,
   callerClientKey,
+  connectionForCaller,
   withRoleRules,
 } from '../../security/temporalAccess';
 
@@ -32,20 +32,29 @@ const mapWatch = (watch: any) => ({
   ackedAt: watch.ackedAt?.toISOString() ?? null,
 });
 
+/** An operation's input without the caller's connectionConfig, which goes separately. */
+const withoutConnection = (input: any) => {
+  if (!input || typeof input !== 'object') return input;
+  const { connectionConfig: _connection, ...rest } = input;
+  return rest;
+};
+
 /**
  * The resolvers. Every one of them is wrapped by `withRoleRules`, which checks the
  * operation's role rule (security/temporalAccess.ts) before the resolver runs; a
- * resolver without a rule stops the module from loading. Operations that take a
- * `connectionConfig` also check that the caller may choose the connection, before
- * any service is resolved.
+ * resolver without a rule stops the module from loading. Operations that reach
+ * Temporal first work out the connection the caller acts through
+ * (`connectionForCaller`): the client's assigned connection, or for a platform role
+ * the server-wide one or one it supplies. That happens before any service is
+ * resolved, and a client without a connection is refused there.
  */
 const TemporalResolvers = withRoleRules({
   Query: {
     temporalWorkflowStatus: async (_parent: any, { workflowId, runId, connectionConfig }: any, context: Reactory.Server.IReactoryContext) => {
-      assertConnectionChoiceAllowed(connectionConfig, context);
+      const connection = connectionForCaller(connectionConfig, context);
       try {
         const temporalService: TemporalClientService = context.getService('reactory.TemporalClientService@1.0.0');
-        const client = await temporalService.getClient(connectionConfig);
+        const client = await temporalService.getClient(connection);
         const handle = client.workflow.getHandle(workflowId, runId);
         const desc = await handle.describe();
 
@@ -66,10 +75,10 @@ const TemporalResolvers = withRoleRules({
     },
 
     temporalQueryWorkflow: async (_parent: any, { input }: any, context: Reactory.Server.IReactoryContext) => {
-      assertConnectionChoiceAllowed(input?.connectionConfig, context);
+      const connection = connectionForCaller(input?.connectionConfig, context);
       try {
         const temporalService: TemporalClientService = context.getService('reactory.TemporalClientService@1.0.0');
-        return await temporalService.queryWorkflow(input, input.connectionConfig);
+        return await temporalService.queryWorkflow(withoutConnection(input), connection);
       } catch (error: any) {
         context.log(`Error executing Temporal workflow query: ${error.message}`, { error }, 'error');
         throw error;
@@ -100,10 +109,10 @@ const TemporalResolvers = withRoleRules({
     },
 
     temporalPing: async (_parent: any, { connectionConfig }: any, context: Reactory.Server.IReactoryContext) => {
-      assertConnectionChoiceAllowed(connectionConfig, context);
+      const connection = connectionForCaller(connectionConfig, context);
       try {
         const temporalService: TemporalClientService = context.getService('reactory.TemporalClientService@1.0.0');
-        const client = await temporalService.getClient(connectionConfig);
+        const client = await temporalService.getClient(connection);
         await client.workflowService.getSystemInfo({});
         return true;
       } catch (error: any) {
@@ -115,10 +124,10 @@ const TemporalResolvers = withRoleRules({
 
   Mutation: {
     temporalStartWorkflow: async (_parent: any, { input }: any, context: Reactory.Server.IReactoryContext) => {
-      assertConnectionChoiceAllowed(input?.connectionConfig, context);
+      const connection = connectionForCaller(input?.connectionConfig, context);
       try {
         const temporalService: TemporalClientService = context.getService('reactory.TemporalClientService@1.0.0');
-        const result = await temporalService.startWorkflow(input, input.connectionConfig);
+        const result = await temporalService.startWorkflow(withoutConnection(input), connection);
         return {
           workflowId: result.workflowId,
           runId: result.runId,
@@ -131,10 +140,10 @@ const TemporalResolvers = withRoleRules({
     },
 
     temporalSignalWorkflow: async (_parent: any, { input }: any, context: Reactory.Server.IReactoryContext) => {
-      assertConnectionChoiceAllowed(input?.connectionConfig, context);
+      const connection = connectionForCaller(input?.connectionConfig, context);
       try {
         const temporalService: TemporalClientService = context.getService('reactory.TemporalClientService@1.0.0');
-        await temporalService.signalWorkflow(input, input.connectionConfig);
+        await temporalService.signalWorkflow(withoutConnection(input), connection);
         return true;
       } catch (error: any) {
         context.log(`Error signaling Temporal workflow: ${error.message}`, { error }, 'error');
@@ -143,10 +152,10 @@ const TemporalResolvers = withRoleRules({
     },
 
     temporalCancelWorkflow: async (_parent: any, { workflowId, runId, connectionConfig }: any, context: Reactory.Server.IReactoryContext) => {
-      assertConnectionChoiceAllowed(connectionConfig, context);
+      const connection = connectionForCaller(connectionConfig, context);
       try {
         const temporalService: TemporalClientService = context.getService('reactory.TemporalClientService@1.0.0');
-        await temporalService.cancelWorkflow(workflowId, runId, connectionConfig);
+        await temporalService.cancelWorkflow(workflowId, runId, connection);
         return true;
       } catch (error: any) {
         context.log(`Error cancelling Temporal workflow: ${error.message}`, { error }, 'error');
@@ -209,10 +218,10 @@ const TemporalResolvers = withRoleRules({
     },
 
     temporalTerminateWorkflow: async (_parent: any, { workflowId, reason, runId, connectionConfig }: any, context: Reactory.Server.IReactoryContext) => {
-      assertConnectionChoiceAllowed(connectionConfig, context);
+      const connection = connectionForCaller(connectionConfig, context);
       try {
         const temporalService: TemporalClientService = context.getService('reactory.TemporalClientService@1.0.0');
-        await temporalService.terminateWorkflow(workflowId, reason, runId, connectionConfig);
+        await temporalService.terminateWorkflow(workflowId, reason, runId, connection);
         return true;
       } catch (error: any) {
         context.log(`Error terminating Temporal workflow: ${error.message}`, { error }, 'error');

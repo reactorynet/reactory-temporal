@@ -39,6 +39,7 @@ import TemporalWorkflowWatchModel, {
   TemporalWorkflowWatchDocument,
 } from '../models/TemporalWorkflowWatch';
 import { TemporalClientService, DEFAULT_MAX_RESULT_BYTES } from './TemporalClientService';
+import { assignedConnectionName, readNamedConnection, sameConnection } from './clientConnections';
 import {
   DEFAULT_SETTLED_EVENT,
   informationalEventFor,
@@ -367,8 +368,15 @@ export class TemporalEventBridgeService implements ITemporalEventBridge {
     return `${watch.workflowId}|${watch.eventKey}|${watch.eventName}|${watch.clientKey || ''}`;
   }
 
-  /** The connection config a watch was registered with. */
+  /**
+   * The connection config a watch was registered with. A watch made through the
+   * connection assigned to its client is read again from that assignment, exactly
+   * as the step used it, so the server-wide credentials or a client setting are
+   * never mixed in.
+   */
   private connectionFor(watch: TemporalWorkflowWatchDocument): ITemporalConnectionConfig | undefined {
+    const assigned = assignedConnectionName(watch.clientKey);
+    if (assigned && sameConnection(watch.connectionKey, assigned)) return readNamedConnection(assigned);
     if (!watch.namespace && !watch.address && !watch.connectionKey) return undefined;
     return {
       namespace: watch.namespace,

@@ -5,11 +5,12 @@
  *   and in the resolver; an operation added without one fails this suite and stops
  *   the resolver map from building.
  * - Each operation, for an anonymous caller, the guest user, a signed-in user
- *   without roles, an operator, the two administrator roles of the client and an
- *   administrator of another client. A refused caller never reaches a service or
- *   the watch collection.
- * - A caller-supplied connectionConfig is refused from anyone without a platform
- *   role, before anything is contacted.
+ *   without roles, an operator, the two administrator roles of the client, an
+ *   administrator of another client and a platform administrator. A refused caller
+ *   never reaches a service or the watch collection.
+ * - A client's administrators act only through their client's connection; a
+ *   client without one is refused; a caller-supplied connectionConfig is refused
+ *   from anyone without a platform role. All before anything is contacted.
  */
 import { readFileSync } from 'fs';
 import { join } from 'path';
@@ -24,14 +25,14 @@ import { addFakeWatch, fakeWatchState, resetFakeWatches } from '../../models/__t
 
 // ── what this suite expects, written out independently of the module ──────────
 
-const ADMINS = ['ADMIN', 'WORKFLOW_ADMIN'];
-const WATCH_READERS = ['ADMIN', 'WORKFLOW_ADMIN', 'WORKFLOW_OPERATOR'];
+const ADMINS = ['ADMIN', 'WORKFLOW_ADMIN', 'SYSADMIN', 'SYSTEM'];
+const READERS = ['ADMIN', 'WORKFLOW_ADMIN', 'WORKFLOW_OPERATOR', 'SYSADMIN', 'SYSTEM'];
 
 const EXPECTED_RULES: Record<string, string[]> = {
-  temporalWorkflowStatus: ADMINS,
-  temporalQueryWorkflow: ADMINS,
-  temporalPing: ADMINS,
-  temporalWorkflowWatches: WATCH_READERS,
+  temporalWorkflowStatus: READERS,
+  temporalQueryWorkflow: READERS,
+  temporalPing: READERS,
+  temporalWorkflowWatches: READERS,
   temporalStartWorkflow: ADMINS,
   temporalSignalWorkflow: ADMINS,
   temporalCancelWorkflow: ADMINS,
@@ -81,12 +82,40 @@ const CALLERS: Record<string, Caller> = {
   workflowAdmin: { user: { _id: 'u-wfadmin', memberships: { acme: ['USER', 'WORKFLOW_ADMIN'] } }, clientKey: 'acme' },
   // Administrator of globex, calling in acme.
   adminOfAnotherClient: { user: { _id: 'u-other', memberships: { globex: ['USER', 'ADMIN'] } }, clientKey: 'acme' },
+  // A platform role on the user record, no membership in acme.
+  platformAdmin: { user: { _id: 'u-sys', roles: ['SYSADMIN'], memberships: {} }, clientKey: 'acme' },
 };
 
 /** Which callers each rule admits. */
 const ADMITTED: Record<string, string[]> = {
-  admins: ['admin', 'workflowAdmin'],
-  watchReaders: ['admin', 'workflowAdmin', 'operator'],
+  admins: ['admin', 'workflowAdmin', 'platformAdmin'],
+  readers: ['admin', 'workflowAdmin', 'operator', 'platformAdmin'],
+};
+
+/** Two clients with a connection each; initech has none. */
+const CONNECTION_ENV: Record<string, string> = {
+  TEMPORAL_CLIENT_CONNECTIONS: 'acme=ACME_T,globex=GLOBEX_T',
+  TEMPORAL_ACME_T_ADDRESS: 'acme.temporal.internal:7233',
+  TEMPORAL_ACME_T_NAMESPACE: 'acme',
+  TEMPORAL_ACME_T_API_KEY: 'acme-secret-key',
+  TEMPORAL_GLOBEX_T_ADDRESS: 'globex.temporal.internal:7233',
+  TEMPORAL_GLOBEX_T_NAMESPACE: 'globex',
+};
+const ACME_CONNECTION: Record<string, unknown> = {
+  connectionKey: 'ACME_T',
+  address: 'acme.temporal.internal:7233',
+  namespace: 'acme',
+  apiKey: 'acme-secret-key',
+  tls: undefined,
+  exclusive: true,
+};
+const GLOBEX_CONNECTION: Record<string, unknown> = {
+  connectionKey: 'GLOBEX_T',
+  address: 'globex.temporal.internal:7233',
+  namespace: 'globex',
+  apiKey: undefined,
+  tls: undefined,
+  exclusive: true,
 };
 
 function fakeTemporalClientService() {
@@ -108,7 +137,7 @@ function fakeTemporalClientService() {
   return {
     getClient: jest.fn(async () => client),
     queryWorkflow: jest.fn(async () => ({ ok: true })),
-    startWorkflow: jest.fn(async () => ({ workflowId: 'wf-1', runId: 'run-1' })),
+    startWorkflow: jest.fn(async (..._args: any[]) => ({ workflowId: 'wf-1', runId: 'run-1' })),
     signalWorkflow: jest.fn(async () => undefined),
     cancelWorkflow: jest.fn(async () => undefined),
     terminateWorkflow: jest.fn(async () => undefined),
@@ -168,7 +197,17 @@ function schemaFields(): Array<{ typeName: string; name: string; roles: string[]
 }
 
 describe('Temporal GraphQL role rules', () => {
-  beforeEach(() => resetFakeWatches());
+  const savedEnv = { ...process.env };
+  beforeEach(() => {
+    resetFakeWatches();
+    Object.assign(process.env, CONNECTION_ENV);
+  });
+  afterEach(() => {
+    Object.keys(CONNECTION_ENV).forEach((key) => {
+      if (key in savedEnv) process.env[key] = savedEnv[key];
+      else delete process.env[key];
+    });
+  });
 
   describe('every operation has a rule', () => {
     const fields = schemaFields();
@@ -201,7 +240,7 @@ describe('Temporal GraphQL role rules', () => {
   });
 
   describe.each(Object.keys(EXPECTED_RULES).map((operation) => [operation]))('%s', (operation) => {
-    const admitted = EXPECTED_RULES[operation] === WATCH_READERS ? ADMITTED.watchReaders : ADMITTED.admins;
+    const admitted = EXPECTED_RULES[operation] === READERS ? ADMITTED.readers : ADMITTED.admins;
 
     it.each(Object.keys(CALLERS).map((name) => [name]))('caller %s', async (callerName) => {
       const { context, temporal, bridge } = makeContext(CALLERS[callerName]);
@@ -225,7 +264,7 @@ describe('Temporal GraphQL role rules', () => {
   it('an admitted caller reaches the service for an acting operation', async () => {
     const { context, temporal } = makeContext(CALLERS.admin);
     await expect(resolverFor('temporalTerminateWorkflow')({}, ARGS.temporalTerminateWorkflow, context, {})).resolves.toBe(true);
-    expect(temporal.terminateWorkflow).toHaveBeenCalledWith('wf-1', 'r', undefined, undefined);
+    expect(temporal.terminateWorkflow).toHaveBeenCalledWith('wf-1', 'r', undefined, ACME_CONNECTION);
   });
 
   it('a caller with no client is refused', async () => {
@@ -237,11 +276,55 @@ describe('Temporal GraphQL role rules', () => {
     });
   });
 
-  describe('a caller-supplied connectionConfig', () => {
+  describe('the connection a caller acts through', () => {
     const elsewhere = { address: 'temporal.elsewhere.example:7233' };
+    const CONNECTION_OPERATIONS = Object.keys(WITH_CONNECTION);
 
-    it.each(Object.keys(WITH_CONNECTION).map((name) => [name]))(
-      '%s refuses it from a client administrator before contacting anything',
+    /** The connection the fake client service was handed, whichever method ran. */
+    function connectionUsed(temporal: any): any {
+      for (const fn of Object.values(temporal) as jest.Mock[]) {
+        if (fn.mock.calls.length > 0) return fn.mock.calls[0][fn.mock.calls[0].length - 1];
+      }
+      throw new Error('nothing reached the client service');
+    }
+
+    it.each(CONNECTION_OPERATIONS.map((name) => [name]))('%s: an acme administrator uses acme\'s connection', async (operation) => {
+      const { context, temporal } = makeContext(CALLERS.admin);
+      await resolverFor(operation)({}, ARGS[operation], context, {});
+      expect(connectionUsed(temporal)).toEqual(ACME_CONNECTION);
+    });
+
+    it.each(CONNECTION_OPERATIONS.map((name) => [name]))('%s: a globex administrator uses globex\'s connection', async (operation) => {
+      const { context, temporal } = makeContext({ user: CALLERS.adminOfAnotherClient.user, clientKey: 'globex' });
+      await resolverFor(operation)({}, ARGS[operation], context, {});
+      expect(connectionUsed(temporal)).toEqual(GLOBEX_CONNECTION);
+    });
+
+    it.each(CONNECTION_OPERATIONS.map((name) => [name]))(
+      '%s: an administrator of a client without a connection is refused before contacting anything',
+      async (operation) => {
+        const { context, temporal } = makeContext({ user: { _id: 'u-i', memberships: { initech: ['ADMIN'] } }, clientKey: 'initech' });
+        await expect(resolverFor(operation)({}, ARGS[operation], context, {})).rejects.toMatchObject({
+          message: expect.stringMatching(/No Temporal connection is assigned to this client/),
+          extensions: { code: 'FORBIDDEN' },
+        });
+        expect(context.getService).not.toHaveBeenCalled();
+        Object.values(temporal).forEach((fn: any) => expect(fn).not.toHaveBeenCalled());
+      },
+    );
+
+    it('a client whose assigned connection is not configured is refused with the reason', async () => {
+      delete process.env.TEMPORAL_GLOBEX_T_ADDRESS;
+      const { context, temporal } = makeContext({ user: CALLERS.adminOfAnotherClient.user, clientKey: 'globex' });
+      await expect(resolverFor('temporalCancelWorkflow')({}, ARGS.temporalCancelWorkflow, context, {})).rejects.toMatchObject({
+        message: expect.stringMatching(/TEMPORAL_GLOBEX_T_ADDRESS/),
+        extensions: { code: 'FORBIDDEN' },
+      });
+      expect(temporal.cancelWorkflow).not.toHaveBeenCalled();
+    });
+
+    it.each(CONNECTION_OPERATIONS.map((name) => [name]))(
+      '%s refuses a connectionConfig from a client administrator before contacting anything',
       async (operation) => {
         const { context, temporal } = makeContext(CALLERS.admin);
         await expect(resolverFor(operation)({}, WITH_CONNECTION[operation](elsewhere), context, {})).rejects.toMatchObject({
@@ -252,20 +335,42 @@ describe('Temporal GraphQL role rules', () => {
       },
     );
 
-    it.each(Object.keys(WITH_CONNECTION).map((name) => [name]))('%s accepts it from a platform administrator', async (operation) => {
-      const platform: Caller = {
-        user: { _id: 'u-sys', roles: ['SYSADMIN'], memberships: { acme: ['ADMIN'] } },
-        clientKey: 'acme',
-      };
-      const { context } = makeContext(platform);
+    it.each(CONNECTION_OPERATIONS.map((name) => [name]))('%s accepts a connectionConfig from a platform administrator', async (operation) => {
+      const { context, temporal } = makeContext(CALLERS.platformAdmin);
       await expect(resolverFor(operation)({}, WITH_CONNECTION[operation](elsewhere), context, {})).resolves.toBeDefined();
-      expect(context.getService).toHaveBeenCalledWith('reactory.TemporalClientService@1.0.0');
+      expect(connectionUsed(temporal)).toEqual(elsewhere);
+    });
+
+    it('a platform administrator in a client without a connection uses the server-wide one', async () => {
+      const { context, temporal } = makeContext({ user: CALLERS.platformAdmin.user, clientKey: 'initech' });
+      await resolverFor('temporalCancelWorkflow')({}, ARGS.temporalCancelWorkflow, context, {});
+      expect(temporal.cancelWorkflow).toHaveBeenCalledWith('wf-1', undefined, undefined);
+    });
+
+    it('a platform administrator in a client with a connection uses the client\'s', async () => {
+      const { context, temporal } = makeContext(CALLERS.platformAdmin);
+      await resolverFor('temporalCancelWorkflow')({}, ARGS.temporalCancelWorkflow, context, {});
+      expect(temporal.cancelWorkflow).toHaveBeenCalledWith('wf-1', undefined, ACME_CONNECTION);
     });
 
     it('an empty connectionConfig counts as none', async () => {
       const { context, temporal } = makeContext(CALLERS.admin);
       await resolverFor('temporalCancelWorkflow')({}, { workflowId: 'wf-1', connectionConfig: { address: '', namespace: null } }, context, {});
-      expect(temporal.cancelWorkflow).toHaveBeenCalled();
+      expect(temporal.cancelWorkflow).toHaveBeenCalledWith('wf-1', undefined, ACME_CONNECTION);
+    });
+
+    it('the caller\'s connectionConfig is not passed on inside the input', async () => {
+      const { context, temporal } = makeContext(CALLERS.platformAdmin);
+      await resolverFor('temporalStartWorkflow')({}, WITH_CONNECTION.temporalStartWorkflow(elsewhere), context, {});
+      expect(temporal.startWorkflow.mock.calls[0][0]).not.toHaveProperty('connectionConfig');
+    });
+
+    it('no answer carries the connection\'s credentials', async () => {
+      const { context } = makeContext(CALLERS.admin);
+      const answers = await Promise.all(
+        Object.keys(EXPECTED_RULES).map((operation) => resolverFor(operation)({}, ARGS[operation], context, {})),
+      );
+      expect(JSON.stringify(answers)).not.toContain('acme-secret-key');
     });
   });
 
