@@ -36,6 +36,17 @@ export const TEMPORAL_EVENTS = {
 /** Every event name the callback route will accept and publish. */
 export const ALLOWED_EVENT_PREFIX = 'temporal.';
 
+/** Statuses a caller may report on a settle callback. */
+export const REPORTABLE_STATUSES: readonly string[] = Object.freeze([
+  'COMPLETED',
+  'FAILED',
+  'CANCELED',
+  'TERMINATED',
+  'TIMED_OUT',
+  'CONTINUED_AS_NEW',
+  'AWAIT_TIMEOUT',
+]);
+
 /**
  * Map a normalised Temporal status to its informational topic. Returns undefined for
  * a non-terminal status (nothing informational to announce).
@@ -71,24 +82,49 @@ export interface ITemporalSettledEvent extends ITemporalOutcome {
 export interface ITemporalEventBridge {
   /** Register interest in a run's terminal outcome. Idempotent per (workflowId, eventKey). */
   watch(input: ITemporalWatchInput): Promise<{ watchId: string }>;
-  /** Drop a watch — used when a step discovers the run already settled. */
-  unwatch(workflowId: string, eventKey?: string): Promise<void>;
+  /**
+   * Drop a watch — used when a step discovers the run already settled. Only the
+   * watches of `clientKey` are touched; without one, only watches that name no
+   * client.
+   */
+  unwatch(workflowId: string, eventKey?: string, clientKey?: string | null): Promise<void>;
   /** Publish an event into the workflow engine. */
   publish(eventName: string, eventKey: string, data: any): Promise<void>;
-  /** Record an outcome that arrived from outside (callback route) and publish it. */
-  settleFromCallback(input: {
-    workflowId: string;
-    runId?: string;
-    eventName: string;
-    eventKey: string;
-    data: any;
-  }): Promise<{ published: boolean; watchAcked: boolean }>;
-  /** One reconciliation pass: re-attach, re-publish, time out, ack. */
-  sweep(): Promise<ITemporalSweepReport>;
+  /**
+   * Record an outcome that arrived from outside (callback route, GraphQL) and
+   * publish it. Acts only on a watch of `clientKey` that is still waiting for
+   * exactly this event name and key; otherwise nothing is recorded or published
+   * and `accepted` is false.
+   */
+  settleFromCallback(input: ITemporalCallbackInput): Promise<ITemporalCallbackResult>;
+  /**
+   * One reconciliation pass: re-attach, re-publish, time out, ack. With a
+   * `clientKey` only that client's watches are touched; without one (the
+   * background sweep) every client's.
+   */
+  sweep(options?: { clientKey?: string }): Promise<ITemporalSweepReport>;
   /** Begin background reconciliation (idempotent). */
   start(): Promise<void>;
   /** Stop background reconciliation and cancel in-process listeners. */
   stop(): Promise<void>;
+}
+
+/** An outcome or event reported from outside the server. */
+export interface ITemporalCallbackInput {
+  /** The client the caller acts in. Only its watches are considered. */
+  clientKey: string;
+  workflowId: string;
+  runId?: string;
+  eventName: string;
+  eventKey: string;
+  data: any;
+}
+
+export interface ITemporalCallbackResult {
+  /** A waiting watch matched, and the outcome was recorded on it. */
+  accepted: boolean;
+  /** The waiting step is confirmed to have consumed the event. */
+  watchAcked: boolean;
 }
 
 export interface ITemporalSweepReport {

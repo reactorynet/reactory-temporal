@@ -46,6 +46,8 @@ function mockMakeWatch(fields: Record<string, any>): FakeWatch {
 function mockMatches(watch: FakeWatch, query: Record<string, any>): boolean {
   return Object.entries(query).every(([key, value]) => {
     if (value === undefined) return true;
+    // MongoDB: null matches a missing field.
+    if (value === null) return watch[key] === null || watch[key] === undefined;
     if (value && typeof value === 'object' && '$lte' in value) {
       return watch[key] && watch[key].getTime() <= (value as any).$lte.getTime();
     }
@@ -66,15 +68,20 @@ function mockQueryStub(results: FakeWatch[]) {
 jest.mock('../../models/TemporalWorkflowWatch', () => ({
   __esModule: true,
   default: {
-    findOneAndUpdate: jest.fn(async (query: any, update: any) => {
-      const existing = mockStore.find((watch) => mockMatches(watch, query));
-      if (existing) {
-        Object.assign(existing, update.$set || {});
-        return existing;
-      }
-      const created = mockMakeWatch({ ...query, ...(update.$set || {}), ...(update.$setOnInsert || {}) });
-      mockStore.push(created);
-      return created;
+    // Inserts only with `upsert`; awaitable directly or through exec().
+    findOneAndUpdate: jest.fn((query: any, update: any, options: any = {}) => {
+      const run = async () => {
+        const existing = mockStore.find((watch) => mockMatches(watch, query));
+        if (existing) {
+          Object.assign(existing, update.$set || {});
+          return existing;
+        }
+        if (!options.upsert) return null;
+        const created = mockMakeWatch({ ...query, ...(update.$set || {}), ...(update.$setOnInsert || {}) });
+        mockStore.push(created);
+        return created;
+      };
+      return { exec: run, then: (resolve: any, reject: any) => run().then(resolve, reject) };
     }),
     find: jest.fn((query: any) => mockQueryStub(mockStore.filter((watch) => mockMatches(watch, query)))),
     findOne: jest.fn((query: any) => mockQueryStub(mockStore.filter((watch) => mockMatches(watch, query)))),
@@ -426,6 +433,7 @@ describe('TemporalEventBridgeService', () => {
       );
 
       const result = await service.settleFromCallback({
+        clientKey: 'acme',
         workflowId: 'batch_ext',
         runId: 'run-9',
         eventName: DEFAULT_SETTLED_EVENT,
@@ -433,30 +441,25 @@ describe('TemporalEventBridgeService', () => {
         data: { status: 'COMPLETED', result: { ok: true } },
       });
 
-      expect(result).toEqual({ published: true, watchAcked: true });
+      expect(result).toEqual({ accepted: true, watchAcked: true });
       expect(mockStore[0].outcome).toMatchObject({ status: 'COMPLETED', result: { ok: true } });
       expect(mockStore[0].status).toBe('acked');
     });
 
-    it('publishes an unwatched event without persisting anything', async () => {
+    it('publishes nothing for an event no watch waits for', async () => {
       const workflow = fakeWorkflowService();
       const service = makeService(fakeTemporalService(), workflow);
 
       const result = await service.settleFromCallback({
+        clientKey: 'acme',
         workflowId: 'never_watched',
         eventName: TEMPORAL_EVENTS.progress,
         eventKey: 'never_watched',
         data: { stage: 'screening' },
       });
 
-      // A YAML author may still be waiting with an explicit wait_event step.
-      expect(result).toEqual({ published: true, watchAcked: false });
-      expect(workflow.publishWorkflowEvent).toHaveBeenCalledWith(
-        TEMPORAL_EVENTS.progress,
-        'never_watched',
-        { stage: 'screening' },
-        undefined,
-      );
+      expect(result).toEqual({ accepted: false, watchAcked: false });
+      expect(workflow.publishWorkflowEvent).not.toHaveBeenCalled();
       expect(mockStore).toHaveLength(0);
     });
   });

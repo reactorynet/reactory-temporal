@@ -254,6 +254,48 @@ query Watches {
 }
 ```
 
+### 4.5 Who may call what
+
+Every GraphQL operation has a role rule. It is written on the field with `@auth` in
+`graphql/schema/Temporal.graphql` and checked again in the resolver
+(`security/temporalAccess.ts`) before anything is contacted. Roles are checked in the
+request's client. An anonymous caller and a signed-in user without one of the roles
+get nothing.
+
+| Operation | Roles in the client |
+|---|---|
+| `temporalWorkflowStatus`, `temporalQueryWorkflow`, `temporalPing` | ADMIN, WORKFLOW_ADMIN |
+| `temporalStartWorkflow`, `temporalSignalWorkflow`, `temporalCancelWorkflow`, `temporalTerminateWorkflow` | ADMIN, WORKFLOW_ADMIN |
+| `temporalPublishWorkflowEvent`, `temporalSweepWatches` | ADMIN, WORKFLOW_ADMIN |
+| `temporalWorkflowWatches` | ADMIN, WORKFLOW_ADMIN, WORKFLOW_OPERATOR |
+
+Why these roles:
+
+- Operations that start, signal, cancel, terminate, query or describe a Temporal
+  workflow, ping a cluster, publish a workflow-engine event or sweep watches act with
+  the server's network position and its Temporal credentials. They are for workflow
+  administrators of the client.
+- A watch names a run's instance id and step id. Reading watches needs a role that
+  can read any run of the client: the administrators and workflow operators.
+
+More rules:
+
+- **connectionConfig.** A caller-supplied `connectionConfig` is accepted only from a
+  user who holds a platform role (SYSADMIN or SYSTEM on the user record). Everyone
+  else is refused and should leave it out; the module's configuration (section 7) is
+  used. A supplied address would be contacted from the server's network, with the
+  server's Temporal credentials.
+- **Watches belong to a client.** Both listings and every lookup of a watch are
+  limited to the caller's client.
+- **Publishing an event.** `temporalPublishWorkflowEvent` publishes only when a
+  watch of the caller's client exists for that workflow id, event name and key and is
+  still waiting. The event is published under that watch's tenant. Otherwise it
+  publishes nothing and answers `false`.
+- **Sweeping.** `temporalSweepWatches` reconciles only the caller's client's
+  watches. The background sweep, which runs for the server, covers every client.
+
+The REST routes are in section 5.2.
+
 ---
 
 ## 5. How Temporal wakes a Reactory workflow
@@ -290,8 +332,8 @@ before the run starts, and stable across continue-as-new.
 
 ### 5.2 Externally hosted workers
 
-A Temporal worker Reactory did not start (another cluster, another language) can wake
-a waiting instance directly:
+A Temporal worker Reactory did not start (another cluster, another language) can
+report an outcome to the step that waits for it:
 
 ```bash
 curl -X POST "$REACTORY_API_URL/api/temporal/v1/events" \
@@ -300,9 +342,34 @@ curl -X POST "$REACTORY_API_URL/api/temporal/v1/events" \
   -d '{"eventKey":"batch_2026_001","data":{"status":"COMPLETED","result":{"totalSettled":42}}}'
 ```
 
-`GET /api/temporal/v1/watches` lists outstanding watches for the calling partner.
 From inside a Temporal workflow, use the `notifyReactoryActivity` activity (never
 inline workflow code — workflow functions must stay deterministic).
+
+What `POST /api/temporal/v1/events` requires and does:
+
+- **The client key and password.** These are sent as `x-client-key` and
+  `x-client-pwd` and checked by the server's global client authentication.
+- **The event name** must begin with `temporal.`, and `data.status`, when given,
+  must be one of the reportable statuses.
+- **A waiting watch.** The outcome is recorded and published only when a watch of
+  the request's client exists for that workflow id (default: the event key), event
+  name (default: `temporal.workflow.settled`) and key, and is still `pending`. It is
+  published under that watch's tenant. Otherwise nothing is recorded or published.
+  The answer is `200 { success: true, accepted, watchAcked }` either way, and it is
+  the same whether a matching watch is missing, has already settled or belongs to
+  another client.
+
+An event that no watch waits for, for example a `temporal.workflow.progress` event
+for an explicit `wait_event` step, is not published by this route. To receive one, set `eventName` on the
+`temporal_workflow` or `temporal_await` step, so that a watch waits for it.
+
+On a server where publishing a workflow event needs a signed-in user, the route's
+own publish is refused because the request has no user. The outcome is already
+recorded on the watch, and the background sweep delivers it on its next pass.
+
+`GET /api/temporal/v1/watches` lists the request's client's outstanding watches. It
+needs a signed-in user (a bearer token, as for GraphQL) holding ADMIN,
+WORKFLOW_ADMIN or WORKFLOW_OPERATOR in the client; the client key alone is refused.
 
 
 ## 6. Local Development with Podman

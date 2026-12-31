@@ -321,7 +321,7 @@ describe('temporal_workflow', () => {
       // resultPath extracted the subtree.
       expect(result.outputs.result).toBe(42);
       // The now-redundant watch is released.
-      expect(bridge.unwatch).toHaveBeenCalledWith('batch_2026_001', 'batch_2026_001');
+      expect(bridge.unwatch).toHaveBeenCalledWith('batch_2026_001', 'batch_2026_001', 'reactory');
     });
 
     it('resumes from the bridge event payload without touching Temporal', async () => {

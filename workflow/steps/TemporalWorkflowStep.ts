@@ -344,6 +344,14 @@ export class TemporalWorkflowStep extends BaseTemporalStep {
     const eventName = this.optional(this.config.eventName, context) || DEFAULT_SETTLED_EVENT;
     const eventKey = this.optional(this.config.eventKey, context) || start.workflowId;
     const bridge = this.getBridge(context);
+    // The ENGINE tenant of this instance, not the executing context's partner.
+    // Subscription matching is tenant-scoped, so publishing under the step
+    // context's partner would silently fail to wake anything whenever the two
+    // differ (they do: a workflow started without a partner runs under the
+    // engine's default tenant while the step executes under the system context).
+    // The watch belongs to this client, and is looked up again only within it.
+    const clientKey: string | undefined =
+      (context.workflow as any)?.tenantId || (context.reactoryContext?.partner as any)?.key;
 
     // Register the watch BEFORE the terminal pre-check: if the run settles between
     // the check and the suspend, the watch is already in place to publish it, and
@@ -360,13 +368,7 @@ export class TemporalWorkflowStep extends BaseTemporalStep {
         awaitTimeout: deps.awaitTimeout,
         instanceId: context.workflow?.instanceId,
         stepId: this.id,
-        // The ENGINE tenant of this instance, not the executing context's partner.
-        // Subscription matching is tenant-scoped, so publishing under the step
-        // context's partner would silently fail to wake anything whenever the two
-        // differ (they do: a workflow started without a partner runs under the
-        // engine's default tenant while the step executes under the system context).
-        clientKey:
-          (context.workflow as any)?.tenantId || (context.reactoryContext?.partner as any)?.key,
+        clientKey,
         userEmail: (context.reactoryContext?.user as any)?.email,
         maxResultBytes: deps.maxResultBytes,
       });
@@ -393,7 +395,7 @@ export class TemporalWorkflowStep extends BaseTemporalStep {
         deps.connection,
         deps.maxResultBytes,
       );
-      await bridge?.unwatch(start.workflowId, eventKey).catch(() => undefined);
+      await bridge?.unwatch(start.workflowId, eventKey, clientKey).catch(() => undefined);
       context.logger.info(
         `Temporal run ${this.describeTarget(start.workflowId, start.runId)} already terminal (${outcome.status}) — not suspending`,
       );
